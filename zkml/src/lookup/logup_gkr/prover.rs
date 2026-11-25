@@ -139,6 +139,30 @@ pub fn new_batch_multiple_sizes_prove<F: PrimeField, T: Transcript>(
         total_layers = circuits[0].num_vars();
     }
 
+    // GKR 探针：实例尺寸/列数（P1 桥选型用；eprintln 不触碰 transcript）
+    if std::env::var("ZKML_DUMP_GKR_CHALS").is_ok() {
+        let info: Vec<(usize, usize)> = circuits
+            .iter()
+            .map(|c| {
+                let cols = c
+                    .layers()
+                    .first()
+                    .map(|l| l.denominator_column_count())
+                    .unwrap_or(0);
+                (c.num_vars(), cols)
+            })
+            .collect();
+        eprintln!(
+            "[gkr-circuits] type={proof_type:?} total_layers={total_layers} (num_vars,num_denom_cols)={info:?}"
+        );
+    }
+
+    // P1：导出真实 Generic 折叠向量（op13 板上复核；env 未设置时空转）。
+    crate::lookup::operation::inputs::proving::fpga_dump::maybe_dump_logup_fold(
+        &circuits,
+        total_layers,
+    );
+
     // Now for each distinct circuit size we build the expressions and layer iters
     let unique_layer_size: BTreeSet<usize> = circuits.iter().map(|c| c.num_vars()).collect();
     let mut iters_by_var_count = circuits
@@ -188,6 +212,10 @@ pub fn new_batch_multiple_sizes_prove<F: PrimeField, T: Transcript>(
     let mut sumcheck_proofs = vec![];
 
     let mut round_evaluations: Vec<Vec<F>> = vec![];
+
+    // P1：是否把本批 LogUp 逐层轮消息下沉 FPGA（GKR_ONCE 时只桥第一批）。
+    let bridge_batch =
+        crate::lookup::operation::inputs::proving::fpga_bridge::begin_logup_batch(total_layers);
 
     for current_layer_vars in 1..=total_layers {
         let remaining_layers = total_layers - (current_layer_vars - 1);
@@ -285,19 +313,72 @@ pub fn new_batch_multiple_sizes_prove<F: PrimeField, T: Transcript>(
         // Append the current claim to the transcript
         transcript.append_scalars(&[current_claim]);
 
-        let either_mles = proving_info.either_mles();
         let full_sumcheck_expr = proving_info.full_sumcheck_expression();
-        let expr_builder = VirtualPolynomialsBuilder::<F>::new_with_mles(
-            num_threads,
-            current_layer_vars,
-            either_mles,
-        );
 
-        // If we are proving lookups, rather than tables, and its the final round then we have to use a different sumcheck expression
-        let virtual_poly = expr_builder
-            .to_virtual_polys(std::slice::from_ref(&full_sumcheck_expr), &[alpha, lambda]);
+        // P1：LogUp GKR 单层桥（op07_round）。env 未设置/该层不适配 → None →
+        // 纯 CPU prove；桥中途失败 → 报错（transcript 已写字节）。
+        // 表序 = witness_mles_flat ++ eq_mles，与 either_mles/WitIn 编号一致。
+        let bridged = if bridge_batch {
+            let label = match proof_type {
+                ProofType::Lookup => "logup-lookup",
+                ProofType::Table => "logup-table",
+            };
+            // 本层可能混入更小电路的层（同一个 sumcheck 里 2^k 与 2^n 两种表长）。
+            // CPU 对 k 变量 MLE 的处理：`fix_var` 只在剩余轮数 == k 时才固定，
+            // 即变量对齐到「最后 k 个挑战」（eq 也取 sumcheck_point 尾部）。
+            // 等价 n 变量表 = 每个元素按低 n-k 位块内复制：v_ext[i] = v[i >> (n-k)]。
+            let target = 1usize << current_layer_vars;
+            let tables_flat: Vec<Vec<F>> = proving_info
+                .witness_mles_flat
+                .iter()
+                .chain(proving_info.eq_mles.iter())
+                .map(|m| {
+                    let evals = m.evals();
+                    debug_assert!(evals.len() <= target);
+                    if evals.len() == target {
+                        evals.to_vec()
+                    } else {
+                        let shift = current_layer_vars - m.num_vars();
+                        (0..target).map(|i| evals[i >> shift]).collect()
+                    }
+                })
+                .collect();
+            crate::lookup::operation::inputs::proving::fpga_bridge::maybe_prove_logup_layer(
+                label,
+                current_layer_vars,
+                &tables_flat,
+                &full_sumcheck_expr,
+                &[alpha, lambda],
+                transcript,
+            )
+        } else {
+            None
+        };
+        let (proof, final_evals_all, raw_challenges) = match bridged {
+            Some(Ok(res)) => (res.proof, res.final_evals, res.challenges),
+            Some(Err(e)) => {
+                return Err(anyhow!(
+                    "[fpga-bridge] logup layer_vars={current_layer_vars}: {e}"
+                ))
+            }
+            None => {
+                let either_mles = proving_info.either_mles();
+                let expr_builder = VirtualPolynomialsBuilder::<F>::new_with_mles(
+                    num_threads,
+                    current_layer_vars,
+                    either_mles,
+                );
 
-        let (proof, state) = IOPProverState::<F>::prove(virtual_poly, transcript);
+                // If we are proving lookups, rather than tables, and its the final round then we have to use a different sumcheck expression
+                let virtual_poly = expr_builder
+                    .to_virtual_polys(std::slice::from_ref(&full_sumcheck_expr), &[alpha, lambda]);
+
+                let (proof, state) = IOPProverState::<F>::prove(virtual_poly, transcript);
+                let evals = state.get_mle_flatten_final_evaluations();
+                let chals = state.collect_raw_challenges();
+                (proof, evals, chals)
+            }
+        };
 
         // GKR 调试：round-1 的 message evals dump（prover 端）
         if std::env::var("ZKML_DUMP_GKR_CHALS").is_ok() {
@@ -315,10 +396,10 @@ pub fn new_batch_multiple_sizes_prove<F: PrimeField, T: Transcript>(
         }
 
         // Update the sumcheck point
-        sumcheck_point = state.collect_raw_challenges();
+        sumcheck_point = raw_challenges;
 
         // Extract all the evaluations apart from the EQ polys
-        let evals = state.get_mle_flatten_final_evaluations()[..witness_offset as usize].to_vec();
+        let evals = final_evals_all[..witness_offset as usize].to_vec();
 
         // Squeeze the challenges to combine everything into a single sumcheck
         batching_challenge = transcript.append_and_sample(b"logup_batching");

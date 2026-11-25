@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  OP-13 LogUp 分数折叠核 XRT RTL kernel XML (ARCH_OP13_M5.md §1.2, UG1387/UG1393 schema)
+  kernel 名: op13_fold; 控制协议 ap_ctrl_hs
+  寄存器映射 (与 op13_fold_top.v 一致):
+    0x10 num_lo (ptr) / 0x18 num_hi (ptr) / 0x20..0x58 col{0..3}_lo/hi (ptr)
+    0x60 beta (ptr) / 0x68 alpha_pow (ptr)
+    0x70 out_num (ptr) / 0x78 out_den (ptr)
+    0x80 half (uint) / 0x84 mode (uint: 0=Generic 1=InitialLookup 2=InitialTable)
+    0x88 C (uint: 分母列对数, Initial 模式 1..4)
+  数据端口 m_axi_gmem: 256-bit (32B/beat, 1 个 Fr/beat)
+  mode=1 (InitialLookup) 时 num_lo/num_hi 不被核读取 (分子为核内常量 mont(-1))。
+  打包: build/package_fold.sh -> package_xo -kernel_xml <本文件> ...
+-->
+<root versionMajor="1" versionMinor="5">
+  <kernel name="op13_fold" language="ip_c" vlnv="xilinx.com:kernel:op13_fold:1.0"
+          attributes="" preferredWorkGroupSizeMultiple="0" workGroupSize="1"
+          interrupt="false" hwControlProtocol="ap_ctrl_hs">
+    <ports>
+      <port name="m_axi_gmem" mode="master" range="0xFFFFFFFFFFFFFFFF" dataWidth="256"
+            portType="addressable" base="0x0"/>
+      <port name="s_axi_control" mode="slave" range="0x1000" dataWidth="32"
+            portType="addressable" base="0x0"/>
+    </ports>
+    <args>
+      <arg name="num_lo"    addressQualifier="1" id="0"  port="m_axi_gmem"    dataWidth="0"  size="0x8" offset="0x10" hostOffset="0x0"   hostSize="0x8" type="unsigned long long*"/>
+      <arg name="num_hi"    addressQualifier="1" id="1"  port="m_axi_gmem"    dataWidth="0"  size="0x8" offset="0x18" hostOffset="0x8"   hostSize="0x8" type="unsigned long long*"/>
+      <arg name="col0_lo"   addressQualifier="1" id="2"  port="m_axi_gmem"    dataWidth="0"  size="0x8" offset="0x20" hostOffset="0x10"  hostSize="0x8" type="unsigned long long*"/>
+      <arg name="col0_hi"   addressQualifier="1" id="3"  port="m_axi_gmem"    dataWidth="0"  size="0x8" offset="0x28" hostOffset="0x18"  hostSize="0x8" type="unsigned long long*"/>
+      <arg name="col1_lo"   addressQualifier="1" id="4"  port="m_axi_gmem"    dataWidth="0"  size="0x8" offset="0x30" hostOffset="0x20"  hostSize="0x8" type="unsigned long long*"/>
+      <arg name="col1_hi"   addressQualifier="1" id="5"  port="m_axi_gmem"    dataWidth="0"  size="0x8" offset="0x38" hostOffset="0x28"  hostSize="0x8" type="unsigned long long*"/>
+      <arg name="col2_lo"   addressQualifier="1" id="6"  port="m_axi_gmem"    dataWidth="0"  size="0x8" offset="0x40" hostOffset="0x30"  hostSize="0x8" type="unsigned long long*"/>
+      <arg name="col2_hi"   addressQualifier="1" id="7"  port="m_axi_gmem"    dataWidth="0"  size="0x8" offset="0x48" hostOffset="0x38"  hostSize="0x8" type="unsigned long long*"/>
+      <arg name="col3_lo"   addressQualifier="1" id="8"  port="m_axi_gmem"    dataWidth="0"  size="0x8" offset="0x50" hostOffset="0x40"  hostSize="0x8" type="unsigned long long*"/>
+      <arg name="col3_hi"   addressQualifier="1" id="9"  port="m_axi_gmem"    dataWidth="0"  size="0x8" offset="0x58" hostOffset="0x48"  hostSize="0x8" type="unsigned long long*"/>
+      <arg name="beta"      addressQualifier="1" id="10" port="m_axi_gmem"    dataWidth="0"  size="0x8" offset="0x60" hostOffset="0x50"  hostSize="0x8" type="unsigned long long*"/>
+      <arg name="alpha_pow" addressQualifier="1" id="11" port="m_axi_gmem"    dataWidth="0"  size="0x8" offset="0x68" hostOffset="0x58"  hostSize="0x8" type="unsigned long long*"/>
+      <arg name="out_num"   addressQualifier="1" id="12" port="m_axi_gmem"    dataWidth="0"  size="0x8" offset="0x70" hostOffset="0x60"  hostSize="0x8" type="unsigned long long*"/>
+      <arg name="out_den"   addressQualifier="1" id="13" port="m_axi_gmem"    dataWidth="0"  size="0x8" offset="0x78" hostOffset="0x68"  hostSize="0x8" type="unsigned long long*"/>
+      <arg name="half"      addressQualifier="0" id="14" port="s_axi_control" dataWidth="32" size="0x4" offset="0x80" hostOffset="0x70"  hostSize="0x4" type="unsigned int"/>
+      <arg name="mode"      addressQualifier="0" id="15" port="s_axi_control" dataWidth="32" size="0x4" offset="0x84" hostOffset="0x74"  hostSize="0x4" type="unsigned int"/>
+      <arg name="C"         addressQualifier="0" id="16" port="s_axi_control" dataWidth="32" size="0x4" offset="0x88" hostOffset="0x78"  hostSize="0x4" type="unsigned int"/>
+    </args>
+  </kernel>
+</root>

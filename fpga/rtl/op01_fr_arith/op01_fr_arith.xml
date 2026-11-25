@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  OP-01 Fr 域算术单元 XRT RTL kernel XML (ARCH_OP01_M2.md §2.5, UG1387/UG1393 schema)
+  kernel 名: op01_fr_arith; 控制协议 ap_ctrl_hs
+  寄存器映射 (与 op01_fr_arith_top.v 一致):
+    0x10 a (64-bit pointer) / 0x18 b / 0x20 c / 0x28 n (uint) / 0x2C op_sel (uint)
+  数据端口 m_axi_gmem: 256-bit (32B/beat, 1 个 Fr 元素/beat)
+  打包: build/package_op01.sh -> package_xo -kernel_xml <本文件> ...
+-->
+<root versionMajor="1" versionMinor="5">
+  <kernel name="op01_fr_arith" language="ip_c" vlnv="xilinx.com:kernel:op01_fr_arith:1.0"
+          attributes="" preferredWorkGroupSizeMultiple="0" workGroupSize="1"
+          interrupt="false" hwControlProtocol="ap_ctrl_hs">
+    <ports>
+      <port name="m_axi_gmem" mode="master" range="0xFFFFFFFFFFFFFFFF" dataWidth="256"
+            portType="addressable" base="0x0"/>
+      <port name="s_axi_control" mode="slave" range="0x1000" dataWidth="32"
+            portType="addressable" base="0x0"/>
+    </ports>
+    <args>
+      <arg name="a"      addressQualifier="1" id="0" port="m_axi_gmem"    dataWidth="0"  size="0x8" offset="0x10" hostOffset="0x0"  hostSize="0x8" type="unsigned long long*"/>
+      <arg name="b"      addressQualifier="1" id="1" port="m_axi_gmem"    dataWidth="0"  size="0x8" offset="0x18" hostOffset="0x8"  hostSize="0x8" type="unsigned long long*"/>
+      <arg name="c"      addressQualifier="1" id="2" port="m_axi_gmem"    dataWidth="0"  size="0x8" offset="0x20" hostOffset="0x10" hostSize="0x8" type="unsigned long long*"/>
+      <arg name="n"      addressQualifier="0" id="3" port="s_axi_control" dataWidth="32" size="0x4" offset="0x28" hostOffset="0x18" hostSize="0x4" type="unsigned int"/>
+      <arg name="op_sel" addressQualifier="0" id="4" port="s_axi_control" dataWidth="32" size="0x4" offset="0x2C" hostOffset="0x1C" hostSize="0x4" type="unsigned int"/>
+    </args>
+  </kernel>
+</root>

@@ -48,3 +48,70 @@ __pycache__/
 .zcode/
 usb2iic.tar
 target-p1/
+fpga/build/op*_*/
+fpga/build/synth_check/
+fpga/build/patched_link/
+fpga/build/platform_patched/
+# ========== Vivado 综合、实现输出目录（最常见） ==========
+**/.runs/
+**/.run/
+**/.cache/
+**/.hw/
+**/.sim/
+**/.Xil/
+**/ip_user_files/
+
+# ========== 仿真相关 ==========
+xsim.dir/
+*.wdb
+*.vcd
+*.fst
+wave*.do
+# Vivado xelab/xvlog 仿真数据库（可由源码重新生成）
+*.pb
+
+# ========== 输出产物文件：bitstream、checkpoint、xo、报告 ==========
+*.bit
+*.bin
+*.dcp
+*.xo
+*.rpt
+*.log
+*.jou
+*.str
+*.backup.*
+
+# ========== Block Design 自动生成的子目录（.bd本身保留，子产物忽略） ==========
+**/bd/**/ip/
+**/bd/**/synth/
+**/bd/**/sim/
+**/bd/**/hw_handoff/
+**/bd/**/ui/
+**/bd/**/hdl/
+
+# ========== 临时、自动生成ip输出 ==========
+*.gen/
+*.out/
+
+# ========== Vitis / HLS 额外产物 ==========
+.prj/
+solution*/
+_hls/
+
+# ========== 编辑器、系统垃圾 ==========
+.DS_Store
+*.swp
+*~
+*.bak
+
+# ========== fpga/host 编译产物（与同名 .cpp 一一对应，由 Makefile 构建） ==========
+fpga/host/hello_u250
+fpga/host/op01_test
+fpga/host/m3_test
+fpga/host/op13_test
+fpga/host/op_round_host
+
+# ========== fpga/vectors 测试向量/生成脚本/板级证据：仅本地留存，不上库 ==========
+# （hex 向量数据量大、.py 生成器为调试脚本、verdict/result 为运行证据；
+#   需要时由本地生成或单独 -f 提交）
+fpga/vectors/

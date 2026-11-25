@@ -9,6 +9,17 @@ use dp_crypto::{
 
 use super::*;
 
+// FPGA 对拍 dump（M3/M4 测试向量通道）：纯旁路，由 ZKML_FPGA_DUMP=<dir> 环境变量
+// 触发（不进 feature，零编译侵入）；dump 失败只打警告，不影响证明路径。
+// pub(crate)：P1 折叠向量导出（logup_gkr/prover.rs）复用此通道。
+pub(crate) mod fpga_dump;
+
+// M4 FPGA 桥（v1）：ZKML_FPGA_BRIDGE=<dir> 时 linking sumcheck 的轮消息计算
+// 下发 op07_round kernel（独立 C++ host 进程 + 文件握手）；CPU 保留
+// transcript 吸收/挑战采样/折叠。纯 CPU 路径（env 未设置）零影响。
+// pub(crate)：P1 LogUp GKR 单层桥复用同一轮循环（logup_gkr/prover.rs）。
+pub(crate) mod fpga_bridge;
+
 #[derive(Debug, Clone)]
 pub struct LookupSumcheckProof<F: PrimeField> {
     /// The sumcheck proof linking the lookup and the main computation.
@@ -119,9 +130,49 @@ impl LookupInputConfig {
             VirtualPolynomialsBuilder::<F>::new_with_mles(num_threads, num_vars, either_mles);
         let virtual_poly = virtual_poly_builder
             .to_virtual_polys(std::slice::from_ref(&expression), &batching_challenges);
-        let (sumcheck_proof, state) = IOPProverState::<F>::prove(virtual_poly, transcript);
-        let mut evaluations = state.get_mle_flatten_final_evaluations();
-        let sumcheck_point = state.collect_raw_challenges();
+
+        // M4 FPGA 桥（v1）hook：轮消息计算下发 op07_round kernel；CPU 保留
+        // transcript 吸收/挑战采样/折叠。env 未设置或实例不适配 → None → 纯 CPU
+        // prove（零影响）；桥中途失败 → 报错（transcript 已写字节，静默回退会
+        // 产出无效证明）。桥成功路径同时做纯 CPU 影子对拍 → verdict.txt。
+        let bridged = fpga_bridge::maybe_prove_linking::<F, T>(
+            node_id,
+            mles,
+            &eq_polys,
+            weight_mle.as_ref(),
+            &expression,
+            &batching_challenges,
+            num_vars,
+            num_threads,
+            transcript,
+        );
+        let (sumcheck_proof, mut evaluations, sumcheck_point) = match bridged {
+            Some(Ok(res)) => (res.proof, res.final_evals, res.challenges),
+            Some(Err(e)) => panic!("[fpga-bridge] instance failed: {e}"),
+            None => {
+                let (proof, state) = IOPProverState::<F>::prove(virtual_poly, transcript);
+                let evaluations = state.get_mle_flatten_final_evaluations();
+                let sumcheck_point = state.collect_raw_challenges();
+                // FPGA 对拍 dump（旁路，env 未设置时零开销；失败仅警告）：
+                // dump 全局表 (mles++eq_polys++weight) / 单项式调度表 / claimed_sum(直算 MAC) /
+                // 每轮轮消息+挑战 / 终点求值，供 op05_mle_mac / op06_fixlow 逐位对拍。
+                fpga_dump::maybe_dump(
+                    node_id,
+                    mles,
+                    &eq_polys,
+                    weight_mle.as_ref(),
+                    &expression,
+                    &batching_challenges,
+                    num_vars,
+                    num_threads,
+                    &proof,
+                    &state.challenges,
+                    &evaluations,
+                    &sumcheck_point,
+                );
+                (proof, evaluations, sumcheck_point)
+            }
+        };
 
         let weight_eval = if weight_mle.is_some() {
             // In this case the final evaluation is the evaluation for the weight tensor so we pop it off the end

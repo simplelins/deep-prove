@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  OP-07 sumcheck round-mode 轮引擎 XRT RTL kernel XML (UG1387/UG1393 schema)
+  kernel 名: op07_round; 控制协议 ap_ctrl_hs
+  寄存器映射 (与 op07_round_top.v 一致):
+    0x10 sched (64-bit ptr, 调度表 2*M words)
+    0x18+8i    tbl0..tbl7 (64-bit ptr, i=0..6; tbl7 @0x50)
+    0x58 n_vars (uint) / 0x5C k (uint) / 0x60 max_degree (uint) / 0x64 num_mono (uint)
+    0x68 out (64-bit ptr, D+1 words 输出)
+  数据端口 m_axi_gmem: 256-bit (32B/beat, 1 个 Fr/beat)
+  打包: build/package_round.sh -> make_xo_round.tcl (含 §5c baseAddress
+        resolve=user 补丁, save_core 之后)
+-->
+<root versionMajor="1" versionMinor="5">
+  <kernel name="op07_round" language="ip_c" vlnv="xilinx.com:kernel:op07_round:1.0"
+          attributes="" preferredWorkGroupSizeMultiple="0" workGroupSize="1"
+          interrupt="false" hwControlProtocol="ap_ctrl_hs">
+    <ports>
+      <port name="m_axi_gmem" mode="master" range="0xFFFFFFFFFFFFFFFF" dataWidth="256"
+            portType="addressable" base="0x0"/>
+      <port name="s_axi_control" mode="slave" range="0x1000" dataWidth="32"
+            portType="addressable" base="0x0"/>
+    </ports>
+    <args>
+      <arg name="sched"     addressQualifier="1" id="0"  port="m_axi_gmem" dataWidth="0" size="0x8" offset="0x10" hostOffset="0x0"  hostSize="0x8" type="unsigned long long*"/>
+      <arg name="tbl0"      addressQualifier="1" id="1"  port="m_axi_gmem" dataWidth="0" size="0x8" offset="0x18" hostOffset="0x8"  hostSize="0x8" type="unsigned long long*"/>
+      <arg name="tbl1"      addressQualifier="1" id="2"  port="m_axi_gmem" dataWidth="0" size="0x8" offset="0x20" hostOffset="0x10" hostSize="0x8" type="unsigned long long*"/>
+      <arg name="tbl2"      addressQualifier="1" id="3"  port="m_axi_gmem" dataWidth="0" size="0x8" offset="0x28" hostOffset="0x18" hostSize="0x8" type="unsigned long long*"/>
+      <arg name="tbl3"      addressQualifier="1" id="4"  port="m_axi_gmem" dataWidth="0" size="0x8" offset="0x30" hostOffset="0x20" hostSize="0x8" type="unsigned long long*"/>
+      <arg name="tbl4"      addressQualifier="1" id="5"  port="m_axi_gmem" dataWidth="0" size="0x8" offset="0x38" hostOffset="0x28" hostSize="0x8" type="unsigned long long*"/>
+      <arg name="tbl5"      addressQualifier="1" id="6"  port="m_axi_gmem" dataWidth="0" size="0x8" offset="0x40" hostOffset="0x30" hostSize="0x8" type="unsigned long long*"/>
+      <arg name="tbl6"      addressQualifier="1" id="7"  port="m_axi_gmem" dataWidth="0" size="0x8" offset="0x48" hostOffset="0x38" hostSize="0x8" type="unsigned long long*"/>
+      <arg name="tbl7"      addressQualifier="1" id="8"  port="m_axi_gmem" dataWidth="0" size="0x8" offset="0x50" hostOffset="0x40" hostSize="0x8" type="unsigned long long*"/>
+      <arg name="n_vars"    addressQualifier="0" id="9"  port="s_axi_control" dataWidth="32" size="0x4" offset="0x58" hostOffset="0x48" hostSize="0x4" type="unsigned int"/>
+      <arg name="k"         addressQualifier="0" id="10" port="s_axi_control" dataWidth="32" size="0x4" offset="0x5C" hostOffset="0x4C" hostSize="0x4" type="unsigned int"/>
+      <arg name="max_degree" addressQualifier="0" id="11" port="s_axi_control" dataWidth="32" size="0x4" offset="0x60" hostOffset="0x50" hostSize="0x4" type="unsigned int"/>
+      <arg name="num_mono"  addressQualifier="0" id="12" port="s_axi_control" dataWidth="32" size="0x4" offset="0x64" hostOffset="0x54" hostSize="0x4" type="unsigned int"/>
+      <arg name="out"       addressQualifier="1" id="13" port="m_axi_gmem" dataWidth="0" size="0x8" offset="0x68" hostOffset="0x58" hostSize="0x8" type="unsigned long long*"/>
+    </args>
+  </kernel>
+</root>
