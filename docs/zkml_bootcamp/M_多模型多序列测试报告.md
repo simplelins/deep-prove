@@ -194,6 +194,6 @@ target/release/bench-llm --model gpt2 --hf openai-community/gpt2 --sequence 512 
 target/release/bench-llm --model gemma3 --hf google/gemma-3-270m-it --sequence 1024 \
   --streaming --stream-budget-mb 512 --stream-window 2 \
   --prompt-file model_cache/long_prompt.txt --bench model_cache/bench.prompt.csv
-# verify 偶发失败压测（P1 猎捕，带双侧 [p1-linking] dump 的专用二进制）
-cd zkml/model_cache && ./hunt_p1_v2.sh   # s=1024 循环直到失败（最多 8 轮）；或 ./reproduce_p1_s1024.sh
+# verify 偶发失败压测（P1 猎捕）——P1 已于 2026-12-03 修复，见 HANDOFF_会话交接_20261130.md §20-§23
+# 相关猎捕脚本已随 P1 收口全部删除；单次复现仍可用 zkml/model_cache/reproduce_p1_s1024.sh
 ```
