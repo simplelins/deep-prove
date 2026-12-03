@@ -85,6 +85,26 @@ impl RMSNorm<Element> {
             let wrapped_alpha = alpha_handle.wrapped_tensor()?.clone();
             let alpha = Tensor::try_from(&wrapped_alpha)?;
 
+            // P1 §20 哈希链补最后一环：alpha。
+            //
+            // forward 计算的最终输出是 `tmp_output.mul(alpha_forward)`（evaluate.rs），
+            // 而 witness 的 mles[0] 只含 tmp_output（apply 不乘 alpha），
+            // linking sumcheck 用 `mles[0] * weight_mle` 复现输出，其中 weight_mle
+            // 就来自这里现读的 `self.alpha`。
+            //
+            // 若 alpha 在 forward 与 prove 之间被 dry 后重新 hydrate 出不同内容，
+            // 则 `mles[0]*weight != live`，自检必然失败——而输入/输出的哈希链
+            // 完全看不到这个窗口（alpha 是模型参数，此前被当作不变）。
+            //
+            // 这里记录 prove 时刻的 alpha 哈希到 ALPHA_SLOT；forward 侧
+            // （evaluate.rs）记录同一张量到 FORWARD_ALPHA_SLOT，二者不同即打印。
+            #[cfg(feature = "p1-debug")]
+            {
+                use crate::lookup::p1_probe::{check_witness_input, ALPHA_SLOT};
+                let ashape = alpha.shape().clone();
+                check_witness_input(id, ALPHA_SLOT, alpha.data(), &ashape);
+            }
+
             prove_lookup_op(
                 &lookup_op,
                 last_claim,

@@ -50,6 +50,16 @@ where
     PCS: CommitmentScheme,
 {
     let unpadded_input_shape = &shape_step.unpadded_input_shape[0];
+
+    // P1 决定性探针：与 prove 侧 [p1-shape] PROVE 对照。verify 从 shape_steps
+    // 静态重算此形状；若与 prove 期真实 unpadded 形状不同，InputConfig 随之
+    // 不同 → logup sumcheck 形状不同 → 第 0 轮 claim 不符。
+    #[cfg(feature = "p1-debug")]
+    eprintln!(
+        "[p1-shape] VERIFY node={node_id} unpadded_input_shape={:?}",
+        unpadded_input_shape,
+    );
+
     let GenericLookupProof {
         logup_proof,
         sumcheck_proof,
@@ -62,6 +72,24 @@ where
     // 1. Verify the lookup proof
     let chunking_info = lookup_op.chunking_info(table)?;
     let input_config = lookup_op.input_config(chunking_info, unpadded_input_shape);
+
+    // P1 chunking 参数探针：verify 侧重建的 chunking 参数，与 prove 侧
+    // [p1-chunk] PROVE 逐字段对照。right_shift 来自 proof 携带值，
+    // inter_bits/max_bits/table_bits 为静态量，n_chunks 来自 shape_steps。
+    #[cfg(feature = "p1-debug")]
+    eprintln!(
+        "[p1-chunk] VERIFY node={node_id} table_bits={} right_shift={} inter_bits={} max_bits={} value_chunks={} zeroing_chunks={} shifted_chunks={} out_per_chunk={} in_per_chunk={} n_chunks={}",
+        chunking_info.table().table_bit_size(),
+        chunking_info.right_shift(),
+        lookup_op.intermediate_bit_size(),
+        chunking_info.max_bit_size(),
+        chunking_info.number_of_value_chunks(),
+        chunking_info.number_of_zeroing_chunks(),
+        chunking_info.number_of_shifted_chunks(),
+        chunking_info.total_outputs_per_chunk(),
+        chunking_info.total_inputs_per_chunk(),
+        input_config.number_of_chunks(),
+    );
     // Add the fractional outputs to the verifier's numerator and denominator storage
     input_config.sort_fractional_outputs::<F, T, PCS>(verifier, logup_proof)?;
 
@@ -73,6 +101,28 @@ where
     // Now Verify the LogUp proof
     let logup_claim =
         new_verify_logup_proof_multiple_sizes(logup_proof, &logup_instances, verifier.transcript)?;
+
+    // P1 探针：verify 侧 LogUp 点与 fractional outputs。格式与 prove 侧
+    // [p1-logup] PROVE 完全一致，供逐字段逐位对照。
+    #[cfg(feature = "p1-debug")]
+    eprintln!(
+        "[p1-logup] VERIFY node={node_id} logup_point={:?} num={:?} den={:?}",
+        logup_claim
+            .point()
+            .iter()
+            .map(|v| v.into_bigint().to_string())
+            .collect::<Vec<_>>(),
+        logup_claim
+            .numerators()
+            .iter()
+            .map(|v| v.into_bigint().to_string())
+            .collect::<Vec<_>>(),
+        logup_claim
+            .denominators()
+            .iter()
+            .map(|v| v.into_bigint().to_string())
+            .collect::<Vec<_>>(),
+    );
 
     // 2. Construct the lookup sumcheck proof to be passed to the verification method.
     let lookup_sumcheck_proof = LookupSumcheckProof {
@@ -163,6 +213,12 @@ where
         }
     }
 
+    #[cfg(feature = "alpha-debug-shapes")]
+    eprintln!(
+        "[gv-claim] node={node_id} n_claims_entries={} n_commitments={}",
+        commitment_claims.len(),
+        commitments.len(),
+    );
     verifier.commit_verifier.add_witness_claim(
         node_id,
         commitment_claims

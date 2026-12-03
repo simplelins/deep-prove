@@ -233,6 +233,26 @@ where
 
         let input = step_data.input_tensor_at(0)?;
 
+        // P1 §20 哈希链补齐：Requant 是 RMSNorm 内部拆出的 requant 子节点
+        // （rmsnorm/quantise.rs 的 `.with_requant(...)`），N205 类失败点正是它。
+        // 之前只有 rmsnorm 的 lookup_witness 记录哈希，requant 这条通路是盲的：
+        // witness-gen 侧不记录 → prove 侧 check_prove_input 拿到 None → 静默跳过。
+        // 这里补上输入/输出两个端口的记录，使「输出张量在 witness-gen→prove
+        // 之间被改写」这个假设可以被直接证伪或证实。
+        #[cfg(feature = "p1-debug")]
+        {
+            use crate::lookup::p1_probe::{check_witness_input, output_slot};
+            check_witness_input(id, 0, input.data(), &input.shape().clone());
+            if let Ok(out_now) = step_data.output_tensor_at(0) {
+                check_witness_input(
+                    id,
+                    output_slot(0),
+                    out_now.data(),
+                    &out_now.shape().clone(),
+                );
+            }
+        }
+
         self.lookup_witness(id, &input)
     }
 }

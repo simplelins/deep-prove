@@ -1795,6 +1795,12 @@ impl Model<Element> {
                     current_chunk = Some(chunk_id);
                 }
                 let t0 = std::time::Instant::now();
+                // P1 forward 读取时刻探针：把 node id 放进 thread-local，供
+                // evaluate_quantised_internal（拿不到 NodeId）在读取瞬间记录
+                // 哈希。run 线程顺序执行每层 → thread-local 安全；在外层
+                // wrapper 设即可（内层 runner 会走 inner.run_layer）。
+                #[cfg(feature = "p1-debug")]
+                crate::lookup::p1_probe::set_current_node_id(Some(node_id.0));
                 runner
                     .run_layer(node_id, &self.graph, layer, &())
                     .with_context(|| {
@@ -1803,6 +1809,8 @@ impl Model<Element> {
                             layer.as_kind_str()
                         )
                     })?;
+                #[cfg(feature = "p1-debug")]
+                crate::lookup::p1_probe::set_current_node_id(None);
                 t_forward += t0.elapsed();
                 coordinator.ingest_steps();
                 let t1 = std::time::Instant::now();

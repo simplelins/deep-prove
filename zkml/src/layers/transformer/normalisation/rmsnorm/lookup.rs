@@ -41,14 +41,47 @@ impl RMSNorm<Element> {
         // witness 冻结新值而本节点从稳定输入重算旧值（P1 全部签名）。
         #[cfg(feature = "p1-debug")]
         {
+            use crate::lookup::p1_probe::{output_slot, NORMALISATION_SLOT};
             crate::lookup::p1_probe::check_witness_input(id, 0, input.data(), &input_shape);
             if let Ok(out_now) = step.output_tensor_at(0) {
                 crate::lookup::p1_probe::check_witness_input(
                     id,
-                    8,
+                    output_slot(0),
                     out_now.data(),
                     &out_now.shape().clone(),
                 );
+            }
+            // normalisation 是 witness 生成的第三个输入，经 RMSNormHandle 的
+            // TensorHandle 读取。若它在 forward 与 witness-gen 之间被 dry 后从
+            // store 重新 hydrate 出不同内容，witness 就会偏离 claim 与活张量，
+            // 而 input/output 的哈希链完全看不到。
+            if let Ok(norm_tensor) = Tensor::try_from(rmsnorm_data.normalisation.clone()) {
+                crate::lookup::p1_probe::check_witness_input(
+                    id,
+                    NORMALISATION_SLOT,
+                    norm_tensor.data(),
+                    &norm_tensor.shape().clone(),
+                );
+            }
+            // P1 §20：alpha 哈希链（第三个「被 forward 与 prove 各读一次」的
+            // 参数张量）。witness 的 mles[0] 不含 alpha，sumcheck 靠 weight_mle
+            // 乘上去；若 prove 时刻现读的 alpha 与 forward 算 live 输出时用的
+            // 不是同一份，`mles[0]*weight != live` 而自检必失败。
+            // 此前 alpha 未被任何探针覆盖。
+            //
+            // 注意：alpha 在 prove 侧（rmsnorm/prove.rs）记录到 ALPHA_SLOT，
+            // 由 check_prove_input 自动对照；这里在 witness-gen 侧记录同一张量，
+            // 覆盖「witness-gen → prove」窗口。
+            if let Some(alpha_handle) = self.alpha.as_ref() {
+                if let Ok(alpha_tensor) = Tensor::try_from(alpha_handle.wrapped_tensor()?.clone())
+                {
+                    crate::lookup::p1_probe::check_witness_input(
+                        id,
+                        crate::lookup::p1_probe::ALPHA_SLOT,
+                        alpha_tensor.data(),
+                        &alpha_tensor.shape().clone(),
+                    );
+                }
             }
         }
 
