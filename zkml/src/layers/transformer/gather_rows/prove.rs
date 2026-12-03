@@ -270,6 +270,7 @@ pub fn build_score_window_verifier_instances<F: PrimeField>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ark_ff::{AdditiveGroup, Field};
     use crate::layers::transformer::attention_mask::AttentionSpan;
 use crate::lookup::logup_gkr::prover::new_batch_multiple_sizes_prove;
     use crate::lookup::logup_gkr::verifier::new_verify_logup_proof_multiple_sizes;
@@ -847,6 +848,290 @@ use crate::lookup::logup_gkr::prover::new_batch_multiple_sizes_prove;
             "corrupted gather must break the fraction balance"
         );
     }
+
+    /// 最小复现：gathered_mle 的 SW 输出 vs build_score_window_logup_inputs
+    /// 的 lookup value 列逐位对照（claims-batching round-0 mismatch 的
+    /// committed poly vs claim 数据源对拍）。
+    ///
+    /// ⚠️ 形状必须**非 2 的幂**（q=6/s=5 → q_pad=8/s_pad=8）：padded 网格
+    /// cell id 与 unpadded data 偏移只有在 q、s 都是 2 的幂时才相等，取幂次
+    /// 形状会让该路径错误（v38 实锤的 2096128/2097152 错位）完全隐形。
+    /// heads=3 且**非 2 的幂**：同时覆盖跨 head 错位（cell id / heads 不整除）。
+    #[test]
+    fn test_sw_gathered_vs_lookup_cols() -> Result<()> {
+        use crate::layers::transformer::attention_mask::AttentionMask;
+        let heads: usize = 3;
+        let q: usize = 6;
+        let s: usize = 5;
+        let w: usize = 2;
+        let bw: usize = 2;
+
+        // 角掩码输出（scores 的模拟）：SW-gather 的输入
+        let data: Vec<i64> = (0..heads * q * s).map(|i| (i as i64 * 7 + 3) % 50 - 25).collect();
+        let input = crate::tensor::Tensor::new(vec![heads, q, s].into(), data.clone())?;
+
+        // gathered_mle 的 SW 输出（committed witness 的数据源）
+        let gr = GatherRows::new_score_window(AttentionSpan::Local(bw), 1);
+        let gathered = gr.test_gathered_mle_elements::<Fr>(&input, bw)?;
+
+        // build 的 lookup value 列：scores_flat[cell(t)]（t = h·q_pad·w + i·w + off）
+        let q_pad = q.next_power_of_two();
+        let s_pad = s.next_power_of_two();
+        let s_unpadded = s;
+        let scores_flat: Vec<Fr> = (0..heads * q_pad * s_pad)
+            .map(|idx| {
+                let h = idx / (q_pad * s_pad);
+                let i = (idx % (q_pad * s_pad)) / s_pad;
+                let j = idx % s_pad;
+                if i < q && j < s {
+                    Fr::from(data[h * q * s + i * s + j])
+                } else {
+                    Fr::ZERO
+                }
+            })
+            .collect();
+        let lookup_value: Vec<Fr> = (0..heads * q_pad * w)
+            .map(|t| {
+                let c = score_window_source_cell(t, w, q_pad, s_pad, s_unpadded);
+                scores_flat[c]
+            })
+            .collect();
+
+        // 逐位对照
+        assert_eq!(gathered.as_slice().len(), lookup_value.len(), "length mismatch");
+        for (t, (g, l)) in gathered.as_slice().iter().zip(lookup_value.iter()).enumerate() {
+            assert_eq!(g, l, "t={t}: gathered != lookup_value");
+        }
+        println!("sw gathered == lookup_value 逐位一致（{} 元素）", gathered.as_slice().len());
+        Ok(())
+    }
+
+    /// Rows 模式的同类回归：多 head + 非 2 的幂 s，committed witness
+    /// （gathered_mle）必须与 GKR 查询侧列（build_gather_logup_inputs 的
+    /// k_field）逐位一致。heads>1 且 s 非 2 的幂时 padded 行号 j 的
+    /// `j·dk` 偏移会跨 head（v38 SW 同类错误 2096128/2097152 的姊妹）。
+    #[test]
+    fn test_rows_gathered_vs_lookup_cols_nonpow2_multihead() -> Result<()> {
+        use crate::layers::transformer::attention_mask::AttentionSpan;
+        let heads: usize = 3;
+        let s: usize = 5;
+        let dk: usize = 4;
+        let w: usize = 4;
+
+        let data: Vec<i64> = (0..heads * s * dk)
+            .map(|i| (i as i64 * 11 + 5) % 97 - 48)
+            .collect();
+        let input = crate::tensor::Tensor::new(vec![heads, s, dk].into(), data.clone())?;
+
+        // committed witness 数据源
+        let gr = GatherRows::new(AttentionSpan::Local(w), 1);
+        let gathered = gr.test_gathered_mle_elements::<Fr>(&input, w)?;
+
+        // GKR 查询侧：k_field 按 padded grid 展开（与 prove_gather 同构）
+        let s_pad = s.next_power_of_two();
+        let rows_pad = heads * s_pad;
+        let k_field: Vec<Vec<Fr>> = (0..rows_pad)
+            .map(|r| {
+                let r_head = r / s_pad;
+                let r_row = r % s_pad;
+                let in_grid = r_head < heads && r_row < s;
+                (0..dk)
+                    .map(|d| {
+                        if in_grid {
+                            Fr::from(data[(r_head * s + r_row) * dk + d])
+                        } else {
+                            Fr::ZERO
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+
+        let t_len = heads * s_pad * w;
+        let mut lookup_cols = vec![Vec::with_capacity(t_len); dk];
+        for t in 0..t_len {
+            let j = gather_source_row(t, w, s_pad, s);
+            for d in 0..dk {
+                lookup_cols[d].push(k_field[j][d]);
+            }
+        }
+
+        // 展平布局对照：flat[t·dk + d] == lookup_cols[d][t]
+        assert_eq!(gathered.as_slice().len(), t_len * dk);
+        for t in 0..t_len {
+            for d in 0..dk {
+                assert_eq!(
+                    gathered.as_slice()[t * dk + d],
+                    lookup_cols[d][t],
+                    "t={t} d={d}: gathered != lookup col"
+                );
+            }
+        }
+        println!("rows gathered == lookup_cols 逐位一致（{} 元素）", t_len * dk);
+        Ok(())
+    }
+
+    /// e_d claim 点布局一致性（α e2e N396 根因回归）。
+    ///
+    /// 张量 MLE 约定：flat = cell·dk + d（row-major），变量 0 ↔ LSB → d 是
+    /// 低位变量。Rows 模式的 per-column GKR claims 经 e_d 扩展映射回展平
+    /// poly 时，e_d 必须是 d 的二进制编码且前置（占据点的低位端）。修复前
+    /// 两处皆错：one-hot（位置 d 置 1 → 绑定后选 2^d，d ≥ n_d_vars 时全零
+    /// 选 0）+ 后置（d 变量被绑到空间点坐标上）。任一错位都会使上游
+    /// requant witness 在 claim 点的求值变成垃圾（v19 [p1-errstruct] 实锤：
+    /// witness@claim=11503957... ≠ claim=15835526...，linking round-0 失败）。
+    ///
+    /// 正对照：bin_d ++ space_point → 展平 poly 求值 == GKR claim eval；
+    /// 负对照 1：one-hot（修复前编码）；负对照 2：space_point ++ bin_d（修复
+    /// 前位置）——两者求值都 != claim eval。
+    #[test]
+    fn test_gather_ed_claim_point_layout_matches_flattened_poly() -> Result<()> {
+        let (heads, s_unpadded, s_pad, w, dk) = (1usize, 6usize, 8usize, 2usize, 4usize);
+        let rows = heads * s_pad;
+        let mut rng = ark_std::test_rng();
+        // 模拟 requant 输出（gather 输入张量）：unpadded 行随机，padded 行零
+        let k: Vec<Vec<Fr>> = (0..rows)
+            .map(|r| {
+                (0..dk)
+                    .map(|d| {
+                        if r < heads * s_unpadded {
+                            Fr::rand(&mut rng)
+                        } else {
+                            Fr::ZERO
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+
+        let mut t_prove = Blake3Transcript::new(b"gather_ed_layout");
+        let mut t_verify = Blake3Transcript::new(b"gather_ed_layout");
+        let cc: Fr = t_prove.challenge_scalar();
+        let csc: Fr = t_prove.challenge_scalar();
+        let _: Fr = t_verify.challenge_scalar();
+        let _: Fr = t_verify.challenge_scalar();
+
+        let (lookup_input, table_input) =
+            build_gather_logup_inputs(&k, w, heads, s_unpadded, cc, csc)?;
+        let proof_l = new_batch_multiple_sizes_prove(&[lookup_input], &mut t_prove)?;
+        let proof_t = new_batch_multiple_sizes_prove(&[table_input], &mut t_prove)?;
+        let instances = build_gather_verifier_instances(w, rows, dk, cc, csc)?;
+        let claim_l =
+            new_verify_logup_proof_multiple_sizes(&proof_l, &instances[..1], &mut t_verify)?;
+        let claim_t =
+            new_verify_logup_proof_multiple_sizes(&proof_t, &instances[1..], &mut t_verify)?;
+
+        let logup_point = claim_l.point().to_vec();
+        let table_point = claim_t.point().to_vec();
+        let n_d_vars = ceil_log2(dk);
+
+        // 展平 poly（与 witness 生成同布局，变量 0 ↔ LSB）：
+        // K'（gather 输出）：flat = cell*dk + d；输入 V（上游 requant 输出
+        // witness）：flat = r*dk + d
+        let mut k_prime_flat = vec![Fr::ZERO; rows * w * dk];
+        for t in 0..rows * w {
+            let j = gather_source_row(t, w, s_pad, s_unpadded);
+            for d in 0..dk {
+                k_prime_flat[t * dk + d] = k[j][d];
+            }
+        }
+        let k_prime_mle = k_prime_flat.clone().into_mle();
+        let v_flat: Vec<Fr> = k.iter().flat_map(|r: &Vec<Fr>| r.iter().copied()).collect();
+        let v_mle = v_flat.clone().into_mle();
+
+        assert_eq!(
+            k_prime_mle.num_vars(),
+            n_d_vars + logup_point.len(),
+            "K' poly vars must match e_d ++ logup_point length"
+        );
+        assert_eq!(
+            v_mle.num_vars(),
+            n_d_vars + table_point.len(),
+            "V poly vars must match e_d ++ table_point length"
+        );
+
+        for d in 0..dk {
+            // 修复布局：e_d = d 的二进制编码，前置（占据 d 低位变量）
+            let bin_d: Vec<Fr> = (0..n_d_vars)
+                .map(|j| Fr::from(((d >> j) & 1) as u64))
+                .collect();
+            // 修复前布局 1：one-hot（位置 d 置 1）——选中 2^d 而非 d
+            let onehot_d: Vec<Fr> = {
+                let mut v = vec![Fr::ZERO; n_d_vars];
+                if d < v.len() {
+                    v[d] = Fr::ONE;
+                }
+                v
+            };
+            // GKR per-column claims：lookup = [v0..v_{dk-1}, index]，
+            // table = [mult, v0..v_{dk-1}, index]
+            let l_eval = claim_l.output_claims()[d].evaluation();
+            let t_eval = claim_t.output_claims()[d + 1].evaluation();
+
+            // 闭式列求值对照：GKR claim eval 语义正确（列 d 在空间点的值）
+            let kcol: Vec<Fr> = (0..rows * w).map(|t| k_prime_flat[t * dk + d]).collect();
+            assert_eq!(
+                kcol.into_mle().evaluate(&logup_point)?,
+                l_eval,
+                "lookup claim d={d} must equal the closed-form column eval"
+            );
+            let vcol: Vec<Fr> = (0..rows).map(|r| v_flat[r * dk + d]).collect();
+            assert_eq!(
+                vcol.into_mle().evaluate(&table_point)?,
+                t_eval,
+                "table claim d={d} must equal the closed-form column eval"
+            );
+
+            // 正对照：e_d 前缀 + 二进制编码 → 展平 poly 求值 == claim eval
+            let point_l_fixed: Vec<Fr> =
+                bin_d.iter().chain(logup_point.iter()).copied().collect();
+            let point_t_fixed: Vec<Fr> =
+                bin_d.iter().chain(table_point.iter()).copied().collect();
+            assert_eq!(
+                k_prime_mle.evaluate(&point_l_fixed)?,
+                l_eval,
+                "K' claim at bin_d++logup_point must equal the flattened K' poly eval (d={d})"
+            );
+            assert_eq!(
+                v_mle.evaluate(&point_t_fixed)?,
+                t_eval,
+                "input claim at bin_d++table_point must equal the row-major V poly eval (d={d})"
+            );
+
+            // 负对照 1：修复前编码（one-hot）→ 维度错位（选 2^d 而非 d）
+            let point_l_onehot: Vec<Fr> =
+                onehot_d.iter().chain(logup_point.iter()).copied().collect();
+            let point_t_onehot: Vec<Fr> =
+                onehot_d.iter().chain(table_point.iter()).copied().collect();
+            assert_ne!(
+                k_prime_mle.evaluate(&point_l_onehot)?,
+                l_eval,
+                "one-hot e_d must mismatch the flattened K' poly (d={d})"
+            );
+            assert_ne!(
+                v_mle.evaluate(&point_t_onehot)?,
+                t_eval,
+                "one-hot e_d must mismatch the row-major V poly (d={d})"
+            );
+
+            // 负对照 2：修复前位置（space_point ++ e_d，e_d 在高位端）→ 错位
+            let point_l_old: Vec<Fr> =
+                logup_point.iter().chain(bin_d.iter()).copied().collect();
+            let point_t_old: Vec<Fr> =
+                table_point.iter().chain(bin_d.iter()).copied().collect();
+            assert_ne!(
+                k_prime_mle.evaluate(&point_l_old)?,
+                l_eval,
+                "postfix bin_d must mismatch the flattened K' poly (d={d})"
+            );
+            assert_ne!(
+                v_mle.evaluate(&point_t_old)?,
+                t_eval,
+                "postfix bin_d must mismatch the row-major V poly (d={d})"
+            );
+        }
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -895,22 +1180,60 @@ impl GatherRows {
                     2 => (1, shape.dim(0), shape.dim(1)),
                     _ => (shape.dim(0), shape.dim(1), shape.dim(2)),
                 };
+                // clamp 上界 = unpadded s（与 build_gather_logup_inputs 一致）。
+                // 此处若传 padded s，padded query 行 i=s_pad 的 off=511 位会
+                // gather 到 j=s_pad（clamp ≤ padded）而 GKR 数据 clamp ≤
+                // s−1（unpadded）——单点差异经 eq 加权污染全部 per-column
+                // claims（e2e v25 [pcs-claim-mismatch] N14 实锤）。
+                let s_unpadded = input
+                    .unpadded_shape()
+                    .dim(if shape.rank() == 2 { 0 } else { 1 });
                 // padded 网格：行数 pad 到 2 的幂，padded 行零填充（源张量为
                 // einsum 输出，零填充约定；claim 链的 padding 修正语义锚定它）
                 let s_pad = s.next_power_of_two();
                 let mut flat = vec![F::ZERO; heads * s_pad * w * dk];
+                #[cfg(feature = "alpha-debug-shapes")]
+                eprintln!(
+                    "[gmle] heads={heads} s={s} s_pad={s_pad} s_unp={s_unpadded} w={w} dk={dk} data_len={} shape={:?} unpadded={:?} data16={:?} flat8={:?}",
+                    data.len(),
+                    shape.iter().copied().collect::<Vec<_>>(),
+                    input.unpadded_shape().iter().copied().collect::<Vec<_>>(),
+                    data.iter().take(16).map(|v| v.to_string()).collect::<Vec<_>>(),
+                    flat.iter().take(8).map(|v| v.into_bigint().to_string()).collect::<Vec<_>>()
+                );
+                // 行循环覆盖到 s_pad：padded query 行（i ≥ s_unpadded）的
+                // gather 值 = clamp 到的 key 行（非零）——与 GKR 的 lookup_cols
+                // 逐位一致（claims-batching 对照 witness poly 与 lookup 数据，
+                // 不一致即 round-0 失败；v30 [gmle]/[lcr] 对拍实锤 i=1023 行
+                // K'=0 vs lookup=非零）
                 for h in 0..heads {
-                    for i in 0..s {
+                    for i in 0..s_pad {
                         for off in 0..w {
                             let t = h * s_pad * w + i * w + off;
-                            let j = gather_source_row(t, w, s_pad, s);
+                            let j = gather_source_row(t, w, s_pad, s_unpadded);
+                            // ⚠️ `j` 是 **padded** 网格（heads × s_pad）的行号；
+                            // `data` 是 **unpadded** 布局（heads × s × dk）。
+                            // heads>1 且 s 非 2 的幂时 j·dk 会跨 head 错位。
+                            // （e2e 里 Rows 的 heads=1，故 s 路径未暴露；与 SW
+                            // 分支 2096128/2097152 同类错误，一并修。）
+                            let j_head = j / s_pad;
+                            let j_row = j % s_pad;
                             for d in 0..dk {
-                                flat[(h * s_pad * w + i * w + off) * dk + d] =
-                                    F::from(data[j * dk + d]);
+                                let val = if j_head < heads && j_row < s {
+                                    F::from(data[(j_head * s + j_row) * dk + d])
+                                } else {
+                                    F::ZERO
+                                };
+                                flat[(h * s_pad * w + i * w + off) * dk + d] = val;
                             }
                         }
                     }
                 }
+                #[cfg(feature = "alpha-debug-shapes")]
+                eprintln!(
+                    "[gmle] post col0_8={:?} (stride-dk 采样: flat[t·dk+0], t=0..8)",
+                    (0..8).map(|t| flat[t * dk].into_bigint().to_string()).collect::<Vec<_>>()
+                );
                 Ok(flat)
             }
             GatherMode::ScoreWindow => {
@@ -923,8 +1246,17 @@ impl GatherRows {
                     3 => (shape.dim(0), shape.dim(1), shape.dim(2)),
                     _ => (shape.dim(0) * shape.dim(1), shape.dim(2), shape.dim(3)),
                 };
-                // padded 网格：q/s pad 到 2 的幂，padded 行/列零填充（与源张量
-                // 的 einsum 零填充约定一致，claim 链的 padding 修正语义锚定它）
+                // clamp 上界 = unpadded s（与 build_score_window_logup_inputs
+                // 一致；unpadded < padded 时的语义同 Rows 分支的教训）
+                let s_unpadded = input
+                    .unpadded_shape()
+                    .last()
+                    .copied()
+                    .unwrap_or(s);
+                // padded 网格：q/s pad 到 2 的幂；行循环覆盖到 q_pad——padded
+                // query 行也 gather clamp 到的 cell 值（与 GKR lookup_cols 逐位
+                // 一致；v31 N10 的 pcs-claim-mismatch 实锤 committed=0 vs
+                // lookup=非零）
                 let q_pad = q.next_power_of_two();
                 let s_pad = s.next_power_of_two();
                 let mut flat = Vec::with_capacity(heads * q_pad * w);
@@ -932,13 +1264,20 @@ impl GatherRows {
                     for i in 0..q_pad {
                         for off in 0..w {
                             let t = h * q_pad * w + i * w + off;
-                            if i < q {
-                                let c = score_window_source_cell(t, w, q_pad, s_pad, s);
-                                if c < data.len() {
-                                    flat.push(F::from(data[c]));
-                                } else {
-                                    flat.push(F::ZERO);
-                                }
+                            let c = score_window_source_cell(t, w, q_pad, s_pad, s_unpadded);
+                            // ⚠️ `c` 是 **padded** 网格（q_pad × s_pad）内的线性
+                            // cell id；`data` 是 **unpadded** 布局（q × s）。
+                            // 二者只在 q、s 均为 2 的幂时相等。此前直接用
+                            // `data[c]` 查表：s=1023/s_pad=1024 时每行错位 i 个
+                            // 元素 → committed poly 几乎全错（e2e v38
+                            // `[sw-diff] total mismatched = 2096128 / 2097152`
+                            // 实锤；claims-batching round-0 由此失败）。
+                            let j_g = c % s_pad; // padded 网格的列（key 位置）
+                            let i_g = (c % (q_pad * s_pad)) / s_pad; // padded 网格的行
+                            let h_g = c / (q_pad * s_pad);
+                            let in_grid = h_g < heads && i_g < q && j_g < s;
+                            if in_grid {
+                                flat.push(F::from(data[(h_g * q + i_g) * s + j_g]));
                             } else {
                                 flat.push(F::ZERO);
                             }
@@ -948,6 +1287,18 @@ impl GatherRows {
                 Ok(flat)
             }
         }
+    }
+}
+
+
+impl GatherRows {
+    /// 测试辅助：公开 gathered_mle（配 padded 数据包装）
+    pub(crate) fn test_gathered_mle_elements<F: PrimeField>(
+        &self,
+        input: &crate::tensor::Tensor<Element>,
+        _bw: usize,
+    ) -> Result<Vec<F>> {
+        self.gathered_mle::<F>(input)
     }
 }
 
@@ -988,10 +1339,10 @@ impl GatherRowsCtx {
     /// proves `K' = gather(K, f)`. The claims about K' and K at the logup
     /// point feed the commitment openings and the claim chain.
     ///
-    /// Claim points: the logup point covers the t-variables (行主序中为高位);
-    /// the flattened poly's d-variables bind to the basis vectors e_d —
-    /// the logup's per-column claims map to the flattened poly's claims at
-    /// (logup_point ++ e_d).
+    /// Claim points: the flattened poly's d-variables bind to the basis
+    /// vectors e_d — the logup's per-column claims map to the flattened
+    /// poly's claims at (e_d ++ logup_point)。d 是展平 poly 的低位变量
+    /// （flat = cell·dk + d，变量 0 ↔ LSB），故 e_d 必须前置。
     pub(crate) fn prove_gather<F, PCS, T>(
         &self,
         id: NodeId,
@@ -1052,14 +1403,20 @@ impl GatherRowsCtx {
             t_len * dk
         );
 
-        // 源行按 padded grid 展开（padded 行零填充）
+        // 源行按 padded grid 展开（padded 行零填充）。
+        // ⚠️ `r` 是 padded 网格行号（heads × s_pad）；`data` 是 unpadded 布局
+        // （heads × s × dk）。s 非 2 的幂时二者不相等——必须按 (head, row)
+        // 分解后重算偏移，否则跨 head 错位（与 gathered_mle 同一课）。
         let rows_pad = heads * s_pad;
         let k_field: Vec<Vec<F>> = (0..rows_pad)
             .map(|r| {
+                let r_head = r / s_pad;
+                let r_row = r % s_pad;
+                let in_grid = r_head < heads && r_row < s;
                 (0..dk)
                     .map(|d| {
-                        if r < heads * s {
-                            F::from(input.data()[r * dk + d])
+                        if in_grid {
+                            F::from(input.data()[(r_head * s + r_row) * dk + d])
                         } else {
                             F::ZERO
                         }
@@ -1090,6 +1447,60 @@ impl GatherRowsCtx {
             );
             eprintln!(
                 "[alpha-shape] kfield_fnv node={id} heads={heads} s={s} s_pad={s_pad} w={w} dk={dk} fnv={flat_fnv:#x}"
+            );
+        }
+        // 诊断对照用：GKR lookup 输入的原始列拷贝（与 build 内部同源同序）
+        #[cfg(feature = "alpha-debug-shapes")]
+        eprintln!(
+            "[lcr] t_len={t_len} s={s} s_pad={s_pad} w={w} dk={dk} data_len={} col0_8={:?}",
+            data_len = input.data().len(),
+            col0_8 = k_field[0].iter().take(8).map(|v| v.into_bigint().to_string()).collect::<Vec<_>>()
+        );
+        let lookup_cols_raw: Vec<Vec<F>> = (0..dk)
+            .map(|d| {
+                (0..t_len)
+                    .map(|t| {
+                        let j = gather_source_row(t, w, s_pad, s);
+                        k_field[j][d]
+                    })
+                    .collect()
+            })
+            .collect();
+        #[cfg(feature = "alpha-debug-shapes")]
+        eprintln!(
+            "[lcr] post col0_8={:?} (t=0..8 的 d=0 列)",
+            lookup_cols_raw[0].iter().take(8).map(|v| v.into_bigint().to_string()).collect::<Vec<_>>()
+        );
+        // [gather-frozen-diff] 真实 committed poly（witness-gen 写入、claims-batching
+        // 实际打开的那一个）vs GKR 查询侧列（build_* 同源）。布局：
+        // k_prime_evals[t·dk + d] 对 lookup_cols_raw[d][t]。
+        // 不一致 ⇒ witness-gen 与 prove 拿到不同的输入元数据/内容。
+        #[cfg(feature = "alpha-debug-shapes")]
+        {
+            let mut frozen_diff = 0usize;
+            for t in 0..t_len {
+                for d in 0..dk {
+                    let f = k_prime_evals[t * dk + d];
+                    let v = lookup_cols_raw[d][t];
+                    if f != v {
+                        if frozen_diff < 16 {
+                            let head = t / (s_pad * w);
+                            let i = (t % (s_pad * w)) / w;
+                            let off = t % w;
+                            let src = gather_source_row(t, w, s_pad, s);
+                            eprintln!(
+                                "[gather-frozen-diff] t={t} d={d} head={head} i={i} off={off} src_row={src} frozen={:?} col={:?}",
+                                f.into_bigint(),
+                                v.into_bigint()
+                            );
+                        }
+                        frozen_diff += 1;
+                    }
+                }
+            }
+            eprintln!(
+                "[gather-frozen-diff] node={id} dk={dk} t_len={t_len} frozen_len={} total mismatched={frozen_diff}",
+                k_prime_evals.len()
             );
         }
         let (lookup_input, table_input) = build_gather_logup_inputs(
@@ -1244,9 +1655,15 @@ impl GatherRowsCtx {
         // 4) The claims wiring (§12): the logup point covers the (head, i, off)
         //    variables; the flattened poly's d-variables bind to the basis
         //    vectors e_d.
-        //    双侧点必须各用各的：K' poly = t_len·dk → lookup 点(log2(t_len) 维)
-        //    ++ e_d；输入 V poly = rows_pad·dk → table 点(log2(rows_pad) 维)
-        //    ++ e_d。此前 input_claims 误用 lookup 点 → 上游收到 27 维点但
+        //    双侧点必须各用各的：K' poly = t_len·dk → e_d ++ lookup 点；
+        //    输入 V poly = rows_pad·dk → e_d ++ table 点。
+        //    变量端约定：张量 MLE 按 flat = cell·dk + d 行主序展平，变量 0 ↔ LSB
+        //    → d 是低位变量（见 generate_witness / into_mle / split_point），
+        //    因此 e_d 必须占据点的低位端（前缀），空间点在高段。此前 e_d 放
+        //    高位端 → 上游 requant witness 在 claim 点的求值是错位垃圾值，
+        //    linking round-0 必然失败（e2e v19 N396 [p1-errstruct] 实锤：
+        //    witness@claim_point=11503957... ≠ claim=15835526...）。
+        //    另：此前 input_claims 误用 lookup 点 → 上游收到 27 维点但
         //    V poly 只有 18 变量（"Point length 27 does not match total variables 18"）。
         let logup_point = claim_l.point().to_vec();
         let table_point = claim_t.point().to_vec();
@@ -1254,12 +1671,18 @@ impl GatherRowsCtx {
         let mut k_prime_claims = Vec::with_capacity(dk);
         let mut input_claims = Vec::with_capacity(dk);
         for d in 0..dk {
-            let mut e_d = vec![F::ZERO; n_d_vars];
-            if d < e_d.len() {
-                e_d[d] = F::ONE;
-            }
-            let point_l: Vec<F> = logup_point.iter().chain(e_d.iter()).copied().collect();
-            let point_t: Vec<F> = table_point.iter().chain(e_d.iter()).copied().collect();
+            // e_d = 列号 d 的二进制编码（bit j of d at position j）。把它作为
+            // d 变量上的点绑定到展平 poly（flat = cell·dk + d，d 为低位变量）
+            // 上，恰好选中维度 d。注意不能用 one-hot（位置 d 置 1）——那会
+            // 选中维度 2^d（d ≥ n_d_vars 时全零选 0），claims 与 poly 维度
+            // 全面错位（α e2e v19 N396 linking round-0 失败根因，单元测试
+            // test_gather_ed_claim_point_layout_matches_flattened_poly 实证：
+            // bin++space 全匹配，onehot++space / space++bin 全不匹配）。
+            let e_d: Vec<F> = (0..n_d_vars)
+                .map(|j| F::from(((d >> j) & 1) as u64))
+                .collect();
+            let point_l: Vec<F> = e_d.iter().chain(logup_point.iter()).copied().collect();
+            let point_t: Vec<F> = e_d.iter().chain(table_point.iter()).copied().collect();
 
             // claim 布局（combine_final_evals）：lookup = [v0..v_{dk-1}, index]，
             // table = [multiplicity, v0..v_{dk-1}, index] —— table 的第 0 个
@@ -1282,9 +1705,88 @@ impl GatherRowsCtx {
         // （本节点的 K' poly vs consumer witness 里的输入列）之间没有交叉校验，
         // 是协议级 soundness 缺口。claims batching 是 eq 修正的多点批处理，
         // 一次 PCS opening 同时覆盖 consumer 点与 logup 点。
-        let mut all_k_prime_claims = k_prime_claims;
-        all_k_prime_claims.extend(last_claims.iter().map(|c| (*c).clone()));
-        prover.add_witness_claim(id, vec![all_k_prime_claims]);
+        // claim 对照检查（alpha-debug）：每个 K'/V claim 的 eval 必须等于
+        // 展平 poly 在 claim 点的真实求值——claims-batching round-0 失败时
+        // 定位错位 claim（e2e v21-v23 实锤该阶段失败但无法定位 claim）
+        #[cfg(feature = "alpha-debug-shapes")]
+        {
+            // 三方对照：GKR claim.eval vs 列 MLE 求值（GKR 数据侧）vs K' poly
+            // 求值（committed witness 侧）。
+            // claim_l.point() 本身 = GKR 的 19 位点（t_len=2^19 的变量序，
+            // LSB-first），不含 e_d——列 MLE 直接在该点求值。
+            eprintln!(
+                "[gather-claim-check] logup_point({})={:?}",
+                logup_point.len(),
+                logup_point.iter().map(|v| v.into_bigint().to_string()).collect::<Vec<_>>()
+            );
+            let col_mles: Vec<_> = (0..dk)
+                .map(|d| {
+                    lookup_cols_raw[d]
+                        .iter()
+                        .copied()
+                        .collect::<Vec<F>>()
+                        .into_mle()
+                })
+                .collect();
+            for (d, claim) in k_prime_claims.iter().enumerate() {
+                let col_eval = col_mles[d].evaluate(&logup_point)?;
+                if col_eval != claim.evaluation() {
+                    eprintln!(
+                        "[gather-claim-mismatch] GKR-vs-col d={d} claim={:?} col_eval={:?}",
+                        claim.evaluation().into_bigint(),
+                        col_eval.into_bigint()
+                    );
+                }
+            }
+            let k_mle = {
+                let flat: Vec<F> = k_prime_evals.chunks(dk).flat_map(|c| c.to_vec()).collect();
+                flat.into_mle()
+            };
+            for (d, claim) in k_prime_claims.iter().enumerate() {
+                let true_eval = k_mle.evaluate(claim.point())?;
+                if true_eval != claim.evaluation() {
+                    eprintln!(
+                        "[gather-claim-mismatch] K' d={d} point_len={} claim={:?} true={:?}",
+                        claim.point().len(),
+                        claim.evaluation().into_bigint(),
+                        true_eval.into_bigint()
+                    );
+                }
+            }
+            let v_flat: Vec<F> = {
+                // V 的 MLE 就是 k_field 本身（table 侧 value 列）——直接复用，
+                // 避免重复一份 padded↔unpadded 偏移逻辑（#21/#22 的教训）
+                let mut v = vec![F::ZERO; rows_pad * dk];
+                for (r, row) in k_field.iter().enumerate() {
+                    for (dd, val) in row.iter().enumerate() {
+                        v[r * dk + dd] = *val;
+                    }
+                }
+                v
+            };
+            let v_mle = v_flat.into_mle();
+            for (d, claim) in input_claims.iter().enumerate() {
+                let true_eval = v_mle.evaluate(claim.point())?;
+                if true_eval != claim.evaluation() {
+                    eprintln!(
+                        "[gather-claim-mismatch] V d={d} point_len={} claim={:?} true={:?}",
+                        claim.point().len(),
+                        claim.evaluation().into_bigint(),
+                        true_eval.into_bigint()
+                    );
+                }
+            }
+            eprintln!("[gather-claim-check] node={id} K'/V claims 对照完成");
+        }
+        // 只注册 K' 的 dk 个列 claim。`last_claims` 是上游（或消费者）对该层
+        // **输入张量 V** 的 claim——它们描述的不是 K' poly，而是 EinSum 的
+        // committed 输出。此前把 last_claims 并入 K' 名下（`claim#dk` 起），
+        // 导致 claims-batching 用 K' poly 在这些点求值 → 与伪造的 eval 不符
+        // → `[pcs-selfcheck] equal=false` → round-0 失败
+        // （α e2e s512 v51 实锤：15 个 gather 节点全部 claim#256 mismatch）。
+        // 与 activation/requant 等层一致：last_claims 只在 sumcheck 内部作为
+        // 输入使用，不注册为 witness claim。
+        prover.add_witness_claim(id, vec![k_prime_claims]);
 
         // 4b) index/重数列 claim 对照闭式重算（position-exact 的关键：没有这一步，
         //     恶意 prover 可用任意索引映射证明错误的重排——如恒等映射）。
@@ -1409,6 +1911,50 @@ impl GatherRowsCtx {
             }
         }
 
+        let lookup_cols_raw_sw: Vec<Vec<F>> = vec![
+            (0..t_len)
+                .map(|t| {
+                    let c = score_window_source_cell(t, w, q_pad, s_pad, s);
+                    scores_flat[c]
+                })
+                .collect(),
+            (0..t_len)
+                .map(|t| {
+                    let c = score_window_source_cell(t, w, q_pad, s_pad, s);
+                    F::from(c as u64)
+                })
+                .collect(),
+        ];
+        // [sw-frozen-diff] 决定性对拍：真实 committed poly（witness-gen 写入、
+        // claims-batching 实际打开的那一个）vs GKR 查询侧 value 列（build_* 同源）。
+        // 不一致 ⇒ witness-gen 与 prove 拿到不同的输入元数据/内容 —— N10 根因。
+        #[cfg(feature = "alpha-debug-shapes")]
+        {
+            let value_col = &lookup_cols_raw_sw[0];
+            let mut frozen_diff = 0usize;
+            for (t, (f, v)) in k_prime_evals.iter().zip(value_col.iter()).enumerate() {
+                if f != v {
+                    if frozen_diff < 16 {
+                        let head = t / (q_pad * w);
+                        let i = (t % (q_pad * w)) / w;
+                        let off = t % w;
+                        let src = score_window_source_cell(t, w, q_pad, s_pad, s);
+                        eprintln!(
+                            "[sw-frozen-diff] t={t} head={head} i={i} off={off} src_cell={src} frozen={:?} value_col={:?}",
+                            f.into_bigint(),
+                            v.into_bigint()
+                        );
+                    }
+                    frozen_diff += 1;
+                }
+            }
+            eprintln!(
+                "[sw-frozen-diff] node={id} frozen_len={} value_len={} total mismatched={frozen_diff}",
+                k_prime_evals.len(),
+                value_col.len()
+            );
+        }
+
         let (lookup_input, table_input) = build_score_window_logup_inputs(
             &scores_flat,
             w,
@@ -1478,6 +2024,66 @@ impl GatherRowsCtx {
             .first()
             .ok_or_else(|| anyhow::anyhow!("missing lookup value claim"))?
             .clone();
+        // SW 三方对照（alpha-debug）：value/index claims 的 eval vs
+        // lookup_cols MLE 求值（GKR 数据侧）vs committed poly（gathered_mle）
+        // 求值——定位 claims-batching 的 N10 mismatch 在哪一侧
+        #[cfg(feature = "alpha-debug-shapes")]
+        {
+            // lookup value 列重建（与 build_score_window_logup_inputs 同源同序）
+            let value_col: Vec<F> = (0..t_len)
+                .map(|t| {
+                    let c = score_window_source_cell(t, w, q_pad, s_pad, s);
+                    scores_flat[c]
+                })
+                .collect();
+            let value_mle = value_col.clone().into_mle();
+            let gr = GatherRows::new_score_window(AttentionSpan::Local(w), heads);
+            let gathered_sw = gr.test_gathered_mle_elements::<F>(&input, w)?;
+            let gathered_check = gathered_sw
+                .iter()
+                .copied()
+                .collect::<Vec<F>>()
+                .into_mle();
+            let two_claims = [value_claim.clone(), claim_l.output_claims()[1].clone()];
+            for (d, claim) in two_claims.iter().enumerate() {
+                let col_eval = value_mle.evaluate(claim.point())?;
+                let gth_eval = gathered_check.evaluate(claim.point())?;
+                if col_eval != claim.evaluation() {
+                    eprintln!(
+                        "[sw-claim-mismatch] GKR-vs-col claim#{d} claim={:?} col={:?}",
+                        claim.evaluation().into_bigint(),
+                        col_eval.into_bigint()
+                    );
+                }
+                if gth_eval != claim.evaluation() {
+                    eprintln!(
+                        "[sw-claim-mismatch] witness-vs-col claim#{d} claim={:?} gth={:?}",
+                        claim.evaluation().into_bigint(),
+                        gth_eval.into_bigint()
+                    );
+                }
+            }
+            // 逐元素 diff：gathered vs lookup_value 的位置分布（前 16 个不一致 t）
+            let mut diff_count = 0usize;
+            for (t, (g, l)) in gathered_sw.as_slice().iter().zip(value_col.iter()).enumerate() {
+                if g != l {
+                    if diff_count < 16 {
+                        let head = t / (q_pad * w);
+                        let i = (t % (q_pad * w)) / w;
+                        let off = t % w;
+                        eprintln!(
+                            "[sw-diff] t={t} head={head} i={i} off={off} gth={:?} lookup={:?}",
+                            g.into_bigint(),
+                            l.into_bigint()
+                        );
+                    }
+                    diff_count += 1;
+                }
+            }
+            eprintln!("[sw-diff] total mismatched = {diff_count} / {}", gathered_sw.as_slice().len());
+            eprintln!("[sw-claim-check] node={id} lookup claims 三方对照完成");
+        }
+
         ensure!(
             value_claim.point() == logup_point.as_slice(),
             "lookup value claim point mismatch"
@@ -1528,10 +2134,10 @@ impl GatherRowsCtx {
             .ok_or_else(|| anyhow::anyhow!("missing table value claim"))?
             .clone();
 
-        // consumer claims 一并注册（同 Rows 模式的 soundness 说明）
-        let mut all_claims = vec![value_claim];
-        all_claims.extend(last_claims.iter().map(|c| (*c).clone()));
-        prover.add_witness_claim(id, vec![all_claims]);
+        // 只注册 value claim。`last_claims` 描述的是本层**输入**（角掩码输出），
+        // 不是 K' poly——并入会导致 claims-batching 的值与 K' 真实求值不符
+        // （同 Rows 模式，见 prove_gather 的说明）。
+        prover.add_witness_claim(id, vec![vec![value_claim]]);
 
         let commitments = vec![k_prime_commitment];
         Ok((
@@ -1626,20 +2232,27 @@ impl GatherRowsCtx {
             "gather fraction balance broken at node {id}"
         );
 
-        // 3) The claims wiring (the mirror of prove_gather)：K' claims 用 lookup
-        //    点，input claims（V poly）用 table 点——与 prove 侧一致。
+        // 3) The claims wiring (the mirror of prove_gather)：K' claims 用
+        //    e_d ++ lookup 点，input claims（V poly）用 e_d ++ table 点——
+        //    与 prove 侧一致；e_d 前置（d 为低位变量），理由见 prove_gather。
         let logup_point = claim_l.point().to_vec();
         let table_point = claim_t.point().to_vec();
         let n_d_vars = ceil_log2(dk);
         let mut k_prime_claims = Vec::with_capacity(dk);
         let mut input_claims = Vec::with_capacity(dk);
         for d in 0..dk {
-            let mut e_d = vec![F::ZERO; n_d_vars];
-            if d < e_d.len() {
-                e_d[d] = F::ONE;
-            }
-            let point_l: Vec<F> = logup_point.iter().chain(e_d.iter()).copied().collect();
-            let point_t: Vec<F> = table_point.iter().chain(e_d.iter()).copied().collect();
+            // e_d = 列号 d 的二进制编码（bit j of d at position j）。把它作为
+            // d 变量上的点绑定到展平 poly（flat = cell·dk + d，d 为低位变量）
+            // 上，恰好选中维度 d。注意不能用 one-hot（位置 d 置 1）——那会
+            // 选中维度 2^d（d ≥ n_d_vars 时全零选 0），claims 与 poly 维度
+            // 全面错位（α e2e v19 N396 linking round-0 失败根因，单元测试
+            // test_gather_ed_claim_point_layout_matches_flattened_poly 实证：
+            // bin++space 全匹配，onehot++space / space++bin 全不匹配）。
+            let e_d: Vec<F> = (0..n_d_vars)
+                .map(|j| F::from(((d >> j) & 1) as u64))
+                .collect();
+            let point_l: Vec<F> = e_d.iter().chain(logup_point.iter()).copied().collect();
+            let point_t: Vec<F> = e_d.iter().chain(table_point.iter()).copied().collect();
 
             // claim 布局：lookup = [v0..v_{dk-1}, index]，table = [mult, v0..v_{dk-1}, index]
             let l_claim = claim_l
@@ -1704,13 +2317,12 @@ impl GatherRowsCtx {
         //    logup 点 claims + consumer 的 claims（与 prove 侧一致，见
         //    prove_gather 第 4 步的 soundness 说明）
         if let Some(commitment) = proof.commitments.first() {
-            let mut all_claims = k_prime_claims;
-            all_claims.extend(last_claims.iter().map(|c| (*c).clone()));
+            // 与 prove 侧一致：只注册 K' 的 dk 个列 claim，不含 last_claims
             verifier
                 .commit_verifier
                 .add_witness_claim(id, vec![VerifierClaim {
                     commitment: commitment.clone(),
-                    claims: all_claims,
+                    claims: k_prime_claims,
                 }]);
         }
 
@@ -1792,6 +2404,7 @@ impl GatherRowsCtx {
             "score window fraction balance broken at node {id}"
         );
 
+
         // 3) claims wiring + index/重数列闭式对照
         // claim 布局：lookup = [value, index]，table = [mult, value, index]
         let value_claim = claim_l
@@ -1842,15 +2455,13 @@ impl GatherRowsCtx {
             .ok_or_else(|| anyhow::anyhow!("missing table value claim"))?
             .clone();
 
-        // 4) consumer claims 一并注册（同 prove 侧）
+        // 4) 与 prove 侧一致：只注册 value claim，不含 last_claims
         if let Some(commitment) = proof.commitments.first() {
-            let mut all_claims = vec![value_claim];
-            all_claims.extend(last_claims.iter().map(|c| (*c).clone()));
             verifier
                 .commit_verifier
                 .add_witness_claim(id, vec![VerifierClaim {
                     commitment: commitment.clone(),
-                    claims: all_claims,
+                    claims: vec![value_claim],
                 }]);
         }
 

@@ -391,27 +391,67 @@ where
             // 会关闭竞态窗口——哈希链三窗口稳定性已验证完毕，默认关闭）
             #[cfg(feature = "p1-debug")]
             if std::env::var("ZKML_HASH_CHAIN").is_ok() {
+                let mut in0_hash: Option<u64> = None;
+                let mut out0_hash: Option<u64> = None;
                 if let Ok(inputs) = step.input_tensors() {
                     for (port, tensor) in inputs.iter().enumerate() {
-                        crate::lookup::p1_probe::record_forward_input(
+                        let h = crate::lookup::p1_probe::record_forward_input(
                             node_id,
                             port,
                             tensor.data(),
                             &tensor.shape(),
                         );
+                        if port == 0 {
+                            in0_hash = Some(h);
+                        }
                     }
                 }
-                // 输出张量：键 port+8（witness-gen 侧对输出用 port+8 对照）
+                // 输出张量：用 output_slot 与输入端口键空间分离（历史 bug：
+                // 原用 port+8 会与输入 port 8 撞键，产生形状不同的假阳性）
                 if let Ok(outputs) = step.output_tensors() {
                     for (port, tensor) in outputs.iter().enumerate() {
-                        crate::lookup::p1_probe::record_forward_input(
+                        let h = crate::lookup::p1_probe::record_forward_input(
                             node_id,
-                            port + 8,
+                            crate::lookup::p1_probe::output_slot(port),
                             tensor.data(),
                             &tensor.shape(),
                         );
+                        if port == 0 {
+                            out0_hash = Some(h);
+                        }
                     }
                 }
+                // P1 [p1-ingest]：ingest 时刻的输入/输出哈希（与 [p1-fwd-read]
+                // 人工比对），并自动对照 forward 读取时刻哈希：
+                //   IN 不同  → 窗口 A（forward 读污染、ingest 已恢复）
+                //   OUT 不同 → 窗口 C（输出在 forward 后被改写）
+                // RMSNorm mult（normalisation）：记录到 NORMALISATION_SLOT
+                // （witness-gen 侧 check_witness_input 自动对照），并与 forward
+                // 读取时刻（FORWARD_MULT_SLOT）对照 → mult/handle 窗口（b）。
+                let mult_hash = if let Some(rms) = step.node_outputs.try_rmsnorm_data() {
+                    match rms.normalisation.tensor() {
+                        Ok(t) => crate::lookup::p1_probe::record_ingest_mult(
+                            node_id,
+                            t.data(),
+                            &t.shape(),
+                        ),
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                };
+                eprintln!(
+                    "[p1-ingest] node=N{} in_hash={} out_hash={} mult={}",
+                    node_id.0,
+                    in0_hash.map_or("none".to_string(), |h| format!("{h:#x}")),
+                    out0_hash.map_or("none".to_string(), |h| format!("{h:#x}")),
+                    mult_hash.map_or("none".to_string(), |h| format!("{h:#x}")),
+                );
+                crate::lookup::p1_probe::compare_forward_read_vs_ingest(
+                    node_id,
+                    in0_hash,
+                    out0_hash,
+                );
             }
             self.steps.entry(chunk_id).or_default().insert(node_id, step);
         }

@@ -771,6 +771,18 @@ where
                         node_id,
                     )?;
 
+                    // P1 顺序排查：记录 prove 侧进入 layer 的 claim 切片指纹，
+                    // 供 verify 侧对照（claims-batching 的 claimed_sum 依赖下标顺序）
+                    #[cfg(feature = "p1-debug")]
+                    {
+                        let refs: Vec<&Claim<F>> = claims_for_prove.iter().collect();
+                        crate::lookup::p1_probe::record_prove_claims(
+                            chunk.chunk_id.0,
+                            node_id,
+                            &refs,
+                        );
+                    }
+
                     // prove or propagate the claims
                     let split_layer = if let ChunkedNode::SplitLayer(split_layer) = node {
                         Some(LayerCtx::Split(split_layer.clone()))

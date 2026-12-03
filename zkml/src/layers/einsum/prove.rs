@@ -150,7 +150,9 @@ impl EinSum<Element> {
         } = self
             .mapping
             .fix_axes(&split_points, &full_inputs, &unpadded_input_shapes)?;
-        let axes_sizes = self.mapping.axes_sizes(&unpadded_input_shapes)?;
+        // Stacked/Outer/Contracted 的尺寸用 padded（2^bits）——stacking 的
+        // fixed polys 已 padded 化（数量 = 2^bits），unpadded 尺寸会错位
+        let axes_sizes = self.mapping.axes_sizes(&input_shapes)?;
         #[cfg(feature = "alpha-debug-shapes")]
         {
             let lhs_vars: Vec<usize> = fixed_lhs_polys

@@ -199,6 +199,19 @@ impl<'a, F: PrimeField, T: Transcript, PCS: CommitmentScheme<Field = F>> Verifie
 
         // Instantiate everything and append relevant info to the transcript
         // iterate over the step proofs in inference order
+        #[cfg(feature = "alpha-debug-shapes")]
+        {
+            let all: Vec<String> = chunk
+                .subgraph
+                .forward_inners()
+                .map(|(id, n)| format!("{id}"))
+                .collect();
+            eprintln!(
+                "[verify-chunk] chunk={chunk_id} nodes={} list={:?}",
+                all.len(),
+                all
+            );
+        }
         for (node_id, node) in chunk.subgraph.forward_inners() {
             let split_layer = if let ChunkedNode::SplitLayer(split_layer) = node {
                 Some(LayerCtx::Split(split_layer.clone()))
@@ -239,6 +252,8 @@ impl<'a, F: PrimeField, T: Transcript, PCS: CommitmentScheme<Field = F>> Verifie
 
             if !layer_ctx.has_proof() {
                 // if the current node is not provable, there is no proof, so we can skip it
+                #[cfg(feature = "alpha-debug-shapes")]
+                eprintln!("[verify-skip] chunk={chunk_id} node={node_id} (no proof)");
                 continue;
             }
             let node_proof = proof
@@ -428,13 +443,43 @@ impl<'a, F: PrimeField, T: Transcript, PCS: CommitmentScheme<Field = F>> Verifie
                         // is fed to two distinct nodes, then this will result
                         // in this port receiving two claims. These must be
                         // aggregated into a single one.
-                        let claims_for_verify = self.verify_merge_claims_proof(
-                            claims_for_node,
-                            proof.merge_claim_proofs.get(&node_id),
-                        )?;
+                        // merge verify 内部 sumcheck 会 panic（sumcheck/verifier.rs:151），
+                        // panic 不携带 anyhow context——必须 catch_unwind 包装才能
+                        // 定位节点（e2e v22 实锤：裸 payload "0th round's..."）
+                        let merged = std::panic::catch_unwind(
+                            std::panic::AssertUnwindSafe(|| {
+                                self.verify_merge_claims_proof(
+                                    claims_for_node,
+                                    proof.merge_claim_proofs.get(&node_id),
+                                )
+                            }),
+                        );
+                        let claims_for_verify = match merged {
+                            Ok(r) => r.with_context(|| format!(
+                                "merge claims verify failed for node {node_id}: {}", layer.describe()
+                            ))?,
+                            Err(payload) => {
+                                let msg = payload
+                                    .downcast_ref::<&str>()
+                                    .map(|s| (*s).to_string())
+                                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                                    .unwrap_or_else(|| "unknown panic".to_string());
+                                anyhow::bail!(
+                                    "merge claims verify panicked for node {node_id}: {}: {msg}",
+                                    layer.describe()
+                                );
+                            }
+                        };
 
                         let my_claims = {
                             if layer.is_provable() {
+                                // P1 顺序排查：与 prove 侧记录的 claim 切片指纹对照
+                                #[cfg(feature = "p1-debug")]
+                                crate::lookup::p1_probe::check_verify_claims(
+                                    chunk_id.0,
+                                    node_id,
+                                    &claims_for_verify.iter().collect_vec(),
+                                );
                                 // per-node catch_unwind：sumcheck 内部 panic 不带
                                 // 节点上下文，包一层让错误链带上 node id（streaming
                                 // verify 的外层 catch 只能看到裸 payload，无法定位）

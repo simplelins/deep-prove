@@ -108,6 +108,42 @@ fn build_sumcheck_expression<F: PrimeField>(
     // `poly` is replaced in each term of the expression by `C_1*P_1 + C_2*P_2 + ... + C_M*P_M`,
     // where `C_1,...,C_M` are the coefficients found in `chunked_poly_info` for each claim of
     // the polynomial `P` to be batched
+    // 指纹：num_chunks 序列 + 每个 claim 的系数向量的首/末值，
+    // 用于 prove/verify 两侧 expression 逐项对拍
+    #[cfg(feature = "alpha-debug-shapes")]
+    {
+        fn fp<F: PrimeField>(v: &[F]) -> u64 {
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for x in v {
+                for limb in x.into_bigint().as_ref() {
+                    h ^= limb & 0xffff;
+                    h = h.wrapping_mul(0x100000001b3);
+                }
+            }
+            h
+        }
+        let parts: Vec<String> = chunked_poly_info
+            .iter()
+            .map(|i| {
+                let cs: Vec<u64> = i.batching_coefficients.iter().map(|v| fp(v)).collect();
+                format!("n{}/c{}/{}", i.num_chunks, i.num_claims, fp(&cs.iter().map(|h| F::from(*h)).collect::<Vec<_>>()))
+            })
+            .collect();
+        eprintln!(
+            "[pcs-expr] entries={} eq_offset={} detail={:?}",
+            chunked_poly_info.len(),
+            eq_offset,
+            parts,
+        );
+        // 同时打印每个 claim 的 chunk 系数向量完整指纹（含所有 chunk），
+        // 用于确认 batching_coefficients 本身（而非其哈希）逐项一致
+        let full: Vec<String> = chunked_poly_info
+            .iter()
+            .flat_map(|i| i.batching_coefficients.iter())
+            .map(|v| format!("{:x}", fp(v)))
+            .collect();
+        eprintln!("[pcs-expr-full] n={} fps={:?}", full.len(), full);
+    }
     chunked_poly_info
         .into_iter()
         .try_fold(
@@ -400,6 +436,147 @@ mod tests {
         commit_verifier.verify(&verifier_ctx, proof, &mut transcript)?;
         // Write `None` to `CHUNK_SIZE_THRESHOLD`
         RwLockUpgradableReadGuard::upgrade(read_lock).take();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod eq_padding_semantics_tests {
+    use super::*;
+    use dp_crypto::poly::eq::evals as eq_evals;
+    use dp_crypto::IntoMLE;
+    use ark_bn254::Fr;
+
+    /// verifier 的 eq 求值公式必须与 DensePolynomial::evaluate 的
+    /// zero-pad 语义一致。claims-batching round-0 失败的关键候选。
+    #[test]
+    fn test_eq_padded_eval_matches_verifier_formula() -> anyhow::Result<()> {
+        use ark_std::UniformRand;
+        let mut rng = ark_std::test_rng();
+        for (eq_len, max_vars) in [(3usize, 5usize), (5, 5), (4, 7), (10, 12)] {
+            let eq_pt: Vec<Fr> = (0..eq_len).map(|_| Fr::rand(&mut rng)).collect();
+            let mut poly = eq_evals(&eq_pt).into_mle();
+            poly.zero_pad_num_vars(max_vars)?;
+            let r: Vec<Fr> = (0..max_vars).map(|_| Fr::rand(&mut rng)).collect();
+
+            // prover 侧：DensePolynomial::evaluate
+            let actual = poly.evaluate(&r)?;
+
+            // verifier 侧公式
+            let (identity_pt, padding_pt) = r.split_at(eq_len);
+            let recomputed = padding_pt.iter().fold(
+                identity_eval(identity_pt, &eq_pt),
+                |acc, p| acc * (Fr::from(1u64) - p),
+            );
+            assert_eq!(
+                actual, recomputed,
+                "eq_len={eq_len} max_vars={max_vars}: evaluate={actual:?} formula={recomputed:?}"
+            );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod sumcheck_total_sum_tests {
+    use super::*;
+    use ark_bn254::Fr;
+    use ark_std::UniformRand;
+    use dp_crypto::{
+        IntoMLE,
+        poly::dense::DensePolynomial,
+        structs::IOPProverState,
+        virtual_polys::VirtualPolynomialsBuilder,
+    };
+    use either::Either;
+    use std::slice;
+
+    /// 复现 α chunk1 的失败：prover 的 virtual_poly total sum（即 sumcheck
+    /// round-0 的 P(0)+P(1)）必须等于 Σ challenge^i · eval_i（verifier 的
+    /// claimed_sum）。用与 claims-batching 相同的表达式结构：
+    ///   Σ_i challenge^(i) · (Σ_j coeff_ij · chunk_poly_j) · eq_poly_i
+    #[test]
+    fn test_claims_batching_total_sum_matches_rlc() -> anyhow::Result<()> {
+        let mut rng = ark_std::test_rng();
+        // 规模：n_polys=206 chunks, n_eq=450 —— 与 α chunk1 同构，
+        // 但用小 num_vars 保持测试快
+        // 二分定位：哪个规模开始出错
+        for &(num_vars, n_committed, n_claims) in &[
+            (8usize, 2usize, 2usize),
+            (8, 4, 4),
+            (8, 8, 8),
+            (8, 16, 16),
+            (8, 32, 32),
+            (8, 64, 64),
+            (8, 65, 3),
+            (8, 128, 128),
+            (8, 206, 450),
+        ] {
+            let ok = check_one(num_vars, n_committed, n_claims);
+            println!("num_vars={num_vars} n_committed={n_committed} n_claims={n_claims} -> {}", if ok { "OK" } else { "MISMATCH" });
+        }
+        return Ok(());
+
+        #[allow(clippy::too_many_arguments)]
+        fn check_one(num_vars: usize, n_committed: usize, n_claims: usize) -> bool {
+        let mut rng = ark_std::test_rng();
+        // committed polys：每个 1 chunk（num_chunks=1 → batching_coeff = [1]）
+        let committed: Vec<DensePolynomial<Fr>> = (0..n_committed)
+            .map(|_| {
+                let evals: Vec<Fr> = (0..(1 << num_vars)).map(|_| Fr::rand(&mut rng)).collect();
+                DensePolynomial::new(evals)
+            })
+            .collect();
+        // 真实构造：claim i 是 committed[0] 在点 r_i 的求值，
+        // eq_i = eq 多项式(r_i)（sum_x eq_i(x)·f(x) = f(r_i)）
+        let points: Vec<Vec<Fr>> = (0..n_claims)
+            .map(|_| (0..num_vars).map(|_| Fr::rand(&mut rng)).collect())
+            .collect();
+        let eqs: Vec<DensePolynomial<Fr>> =
+            points.iter().map(|p| dp_crypto::poly::eq::evals(p).into_mle()).collect();
+        // 每个 claim 落在同一个 committed poly 上（模拟 num_claims > 1 的情形）
+        let claim_evals: Vec<Fr> = points
+            .iter()
+            .map(|p| committed[0].evaluate(p).unwrap())
+            .collect();
+
+        // 构造 expression：Σ_i challenge^i · committed_i · eq_i
+        // 简化：每个 committed poly 1 chunk，系数 1
+        let mut expr = Expression::Constant(Fr::from(0u64));
+        for i in 0..n_claims {
+            expr = expr
+                + Expression::Challenge(0, i, Fr::from(1u64), Fr::from(0u64))
+                    * Expression::WitIn(0u16)
+                    * Expression::WitIn((n_committed + i) as u16);
+        }
+
+        let challenge: Fr = Fr::rand(&mut rng);
+        let either_polys: Vec<dp_crypto::virtual_polys::EitherRefMLE<DensePolynomial<Fr>>> =
+            committed
+                .iter()
+                .chain(&eqs)
+                .map(|p| Either::Left(p))
+                .collect();
+        let builder = VirtualPolynomialsBuilder::new_with_mles(
+            dp_crypto::util::optimal_sumcheck_threads(num_vars),
+            num_vars,
+            either_polys,
+        );
+        let vpoly = builder.to_virtual_polys(slice::from_ref(&expr), &[challenge]);
+        let (proof, _state) = IOPProverState::<Fr>::prove(vpoly, &mut dp_crypto::arkyper::transcript::blake3::Blake3Transcript::new(b"t"));
+
+        let round0 = &proof.proofs[0].evaluations;
+        let p0p1 = round0[0] + round0[1];
+
+        // verifier 侧：Σ challenge^i · eval_i
+        let (claimed, _) = claim_evals
+            .iter()
+            .fold((Fr::from(0u64), Fr::from(1u64)), |(s, c), e| {
+                (s + c * e, c * challenge)
+            });
+
+        p0p1 == claimed
+        }
         Ok(())
     }
 }

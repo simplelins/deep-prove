@@ -247,8 +247,59 @@ impl<F: PrimeField, PCS: CommitmentScheme> CommitmentVerifier<F, PCS> {
             })
             .collect_vec();
 
-        for (_, claims) in witness_claims {
+        #[cfg(feature = "alpha-debug-shapes")]
+        {
+            let total_polys: usize = witness_claims.values().map(|v| v.len()).sum();
+            let total_claims: usize = witness_claims
+                .values()
+                .flat_map(|v| v.iter())
+                .map(|c| c.claims.len())
+                .sum();
+            let nodes: Vec<String> = witness_claims.keys().map(|k| format!("{k}")).collect();
+            eprintln!(
+                "[pcs-v-total] nodes={} polys={} claims={} node_list={:?}",
+                nodes.len(),
+                total_polys,
+                total_claims,
+                nodes,
+            );
+        }
+        for (node_id, claims) in witness_claims {
             for verifier_claim in claims {
+                #[cfg(feature = "alpha-debug-shapes")]
+                {
+                    fn pf<F: PrimeField>(p: &[F]) -> u64 {
+                        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                        for x in p {
+                            for limb in x.into_bigint().as_ref() {
+                                h ^= limb & 0xffff;
+                                h = h.wrapping_mul(0x100000001b3);
+                            }
+                        }
+                        h
+                    }
+                    let pts: Vec<u64> = verifier_claim.claims.iter().map(|c| pf(c.point())).collect();
+                    let evs: Vec<u64> = verifier_claim
+                        .claims
+                        .iter()
+                        .map(|c| {
+                            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                            for limb in c.eval.into_bigint().as_ref() {
+                                h ^= limb & 0xffff;
+                                h = h.wrapping_mul(0x100000001b3);
+                            }
+                            h
+                        })
+                        .collect();
+                    eprintln!(
+                        "[pcs-v-claim] node={node_id} n_claims={} n_chunks={} num_vars={} pt_fp={:?} ev_fp={:?}",
+                        verifier_claim.claims.len(),
+                        verifier_claim.commitment.chunk_commitments.len(),
+                        verifier_claim.commitment.num_vars_for_chunk(),
+                        pts,
+                        evs,
+                    );
+                }
                 num_claims_per_poly.push(verifier_claim.claims.len());
                 let batching_coeffs = verifier_claim
                     .claims
@@ -278,6 +329,8 @@ impl<F: PrimeField, PCS: CommitmentScheme> CommitmentVerifier<F, PCS> {
         let sumcheck_expression = build_sumcheck_expression(batching_coefficients_per_poly)?;
 
         let challenge = transcript.append_and_sample(b"model_batching");
+        #[cfg(feature = "alpha-debug-shapes")]
+        let evals8: Vec<String> = evals.iter().take(8).map(|v| v.into_bigint().to_string()).collect();
         // Calculate the initial sum
         let (claimed_sum, _) = evals
             .into_iter()
@@ -290,6 +343,43 @@ impl<F: PrimeField, PCS: CommitmentScheme> CommitmentVerifier<F, PCS> {
             max_num_variables: max_num_vars,
             ..Default::default()
         };
+        // 关键：verifier 收到的 sumcheck_evals（来自 proof）指纹，
+        // 与 prover 侧 [pcs-eval-check] 对照
+        #[cfg(feature = "alpha-debug-shapes")]
+        {
+            fn fpe<F: PrimeField>(v: &[F]) -> u64 {
+                let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                for x in v {
+                    for limb in x.into_bigint().as_ref() {
+                        h ^= limb & 0xffff;
+                        h = h.wrapping_mul(0x100000001b3);
+                    }
+                }
+                h
+            }
+            eprintln!(
+                "[pcs-v-sumcheck-evals] n={} fp={:x} first3={:?}",
+                sumcheck_evals.len(),
+                fpe(sumcheck_evals),
+                sumcheck_evals.iter().take(3).map(|v| v.into_bigint().to_string()).collect::<Vec<_>>(),
+            );
+            let eq_fps: Vec<u64> = eq_points.iter().map(|p| fpe(p)).collect();
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for f in &eq_fps {
+                h ^= f & 0xffff;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            eprintln!("[pcs-v-eqpoints] n={} combined_fp={:x} lens={:?}", eq_fps.len(), h, eq_points.iter().take(8).map(|p| p.len()).collect::<Vec<_>>());
+        }
+        #[cfg(feature = "alpha-debug-shapes")]
+        eprintln!(
+            "[pcs-batch-verify] claimed_sum={:?} n_claims={} max_num_vars={} evals8={:?} claim_lens8={:?}",
+            claimed_sum.into_bigint().to_string(),
+            sumcheck_evals.len(),
+            max_num_vars,
+            evals8,
+            eq_points.iter().take(8).map(|p| p.len()).collect::<Vec<_>>(),
+        );
         // Run Sumcheck verification
         let subclaim =
             IOPVerifierState::<F>::verify(claimed_sum, &sumcheck_proof, &aux_info, transcript);

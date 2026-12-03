@@ -192,6 +192,18 @@ impl AttentionMask<Element> {
             DensePolynomial::new(evals)
         };
 
+        // D1.1 α 角掩码（banded_window）：三角 attended 指示
+        // [row + col ≥ bw − 1]（1 = attended）。SW 网格上无效位 = 左边界
+        // clamp 位 {row + col < bw−1}（原始 key < 0 被 clamp 到 0），与
+        // evaluate_internal 的 band_mask 三角一致。这不是 causal band
+        // （zeroifier·local）——causal 在 SW 网格恒成立（off ≤ bw−1 ≤ …），
+        // zeroifier·local 会错误 mask 右下角有效位。单一多项式，不分解。
+        if let Some(bw) = self.banded_window {
+            return vec![bool_mle_from_fn(Box::new(move |token, other| {
+                if token + other + 1 >= bw { F::ONE } else { F::ZERO }
+            }))];
+        }
+
         let zeroifier_mle =
             bool_mle_from_fn(Box::new(
                 |token, other| {

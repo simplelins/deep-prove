@@ -1022,14 +1022,15 @@ impl<'a, F: PrimeField> FixedAxesMapping<'a, F> {
         unpadded_shape: &Shape,
     ) -> Result<FixedPolysResult<F>> {
         // Transform the stacking/fixing points into eq_poly evals.
+        // eq evals 全量（padded 2^bits），不按 unpadded 截断（理由见
+        // stacking_coefficients 的注释）
         let lhs_evals = self
             .lhs_fixes
             .iter()
             .map(|fixes| {
                 fixes
                     .iter()
-                    .zip(unpadded_shape.iter())
-                    .map(|(dim_point, size)| dim_point.map(|point| evals(point)[..*size].to_vec()))
+                    .map(|dim_point| dim_point.map(|point| evals(point).to_vec()))
                     .collect::<Vec<FixedAxis<Vec<F>>>>()
             })
             .collect::<Vec<Vec<FixedAxis<Vec<F>>>>>();
@@ -1070,16 +1071,21 @@ impl<'a, F: PrimeField> FixedAxesMapping<'a, F> {
     }
 
     /// Returns only the stacking coefficients, used by the verifier.
-    pub fn stacking_coefficients(&self, unpadded_shape: &Shape) -> Vec<Vec<F>> {
+    /// Stacked 轴的 eq 系数：全量 2^bits（padded）。
+    /// 不按 unpadded 截断——非 pow2 轴（如 SW 的 q=1023/pad 1024）的 padded
+    /// 行有非零计算值（padded query 经 gather/mask/softmax），截断会丢项，
+    /// 导致 LHS claim ≠ 完整求值（e2e v17 N396 requant linking 实锤）。
+    /// padded 部分若数据为 0 则求和不变；非 0 时必须参与。
+    pub fn stacking_coefficients(&self, _shape: &Shape) -> Vec<Vec<F>> {
         self.lhs_fixes
             .iter()
             .map(|fixed_axes| {
-                fixed_axes.iter().zip(unpadded_shape.iter()).rev().fold(
-                    vec![F::ONE],
-                    |acc, (axis, size)| {
+                fixed_axes
+                    .iter()
+                    .rev()
+                    .fold(vec![F::ONE], |acc, axis| {
                         if let FixedAxis::Stacked(point) = axis {
-                            evals(point)[..*size]
-                                .to_vec()
+                            evals(point)
                                 .iter()
                                 .flat_map(|&b| {
                                     acc.par_iter()
@@ -1091,8 +1097,7 @@ impl<'a, F: PrimeField> FixedAxesMapping<'a, F> {
                         } else {
                             acc
                         }
-                    },
-                )
+                    })
             })
             .collect::<Vec<Vec<F>>>()
     }
@@ -1117,15 +1122,14 @@ impl<'a, F: PrimeField> FixedAxesMapping<'a, F> {
             unpadded_shapes.len()
         );
         // Transform the stacking/fixing points into eq_poly evals.
+        // eq evals 全量（padded 2^bits），理由同 lhs_fixes
         let rhs_evals = self
             .rhs_fixes
             .iter()
-            .zip(unpadded_shapes.iter())
-            .map(|(fixes, unpadded_shape)| {
+            .map(|fixes| {
                 fixes
                     .iter()
-                    .zip(unpadded_shape.iter())
-                    .map(|(dim_point, size)| dim_point.map(|point| evals(point)[..*size].to_vec()))
+                    .map(|dim_point| dim_point.map(|point| evals(point).to_vec()))
                     .collect::<Vec<FixedAxis<Vec<F>>>>()
             })
             .collect::<Vec<Vec<FixedAxis<Vec<F>>>>>();
@@ -1142,15 +1146,19 @@ impl<'a, F: PrimeField> FixedAxesMapping<'a, F> {
     fn mles_from_tensor(
         fixed_axes: Vec<FixedAxis<Vec<F>>>,
         tensor: &Tensor<F>,
-        unpadded_shape: &Shape,
+        _unpadded_shape: &Shape,
     ) -> Result<Vec<DensePolynomial<'static, F>>> {
-        // First we reduce the tensor to the unpadded shape
-        let unpadded_data = tensor.reduce_to_shape(unpadded_shape)?.into_data();
+        // padded 全量数据（不 reduce 到 unpadded）：非 pow2 轴的 padded 行
+        // 有非零计算值，截断丢项会导致 LHS claim 错误（e2e v17 N396 实锤）。
+        // fixed_axes 的 beta_evals 已是全量 2^bits（见 lhs_fixes/rhs_fixes），
+        // 与 padded dims 匹配。
+        let padded_data = tensor.data().to_vec();
+        let padded_shape = tensor.shape();
 
         // Now we can construct the multilinear extensions that has been fixed at the correct locations
         let (evaluations, _, contraction_size) =
-            fixed_axes.iter().zip(unpadded_shape.iter()).rev().fold(
-                (unpadded_data, 1usize, 1usize),
+            fixed_axes.iter().zip(padded_shape.iter()).rev().fold(
+                (padded_data, 1usize, 1usize),
                 |(mut current_evals, chunk_size, contraction_acc), (fixed_axis, dim_size)| {
                     match fixed_axis {
                         FixedAxis::Outer(beta_evals) => {
@@ -1212,8 +1220,9 @@ impl<'a, F: PrimeField> FixedAxesMapping<'a, F> {
                     }
                 },
             );
-        // The sumcheck is performed over the contraction axes and we have been working with unpadded data
-        // so we need to pad the evaluations to the next power of two of the contraction axes size.
+        // The sumcheck is performed over the contraction axes; with padded data
+        // every axis is a power of two so contraction_size is already 2^num_vars
+        // (diff = 0); the padding below remains as a safeguard.
         let num_vars = ceil_log2(contraction_size);
         let diff = (1 << num_vars) - contraction_size;
         // `evaluations` represents the MLE of the full tensor (without padding) with all the outer axes fixed.

@@ -82,8 +82,9 @@ impl<F: PrimeField> EinSumContext<F> {
         let output_shapes = self.mapping.output_shapes(&padded_input_shapes)?;
         let unpadded_output_shapes = self.mapping.output_shapes(&unpadded_input_shapes)?;
 
+        // Stacked 等轴尺寸用 padded（与 prover 的 fixed polys 数量一致）
         let contraction_size =
-            self.mapping.axes_sizes(&unpadded_input_shapes)?[AxisType::Contracted];
+            self.mapping.axes_sizes(&padded_input_shapes)?[AxisType::Contracted];
         // Unpack the proof
         let EinSumProof {
             bias_evals,

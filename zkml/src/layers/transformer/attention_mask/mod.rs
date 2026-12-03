@@ -462,6 +462,41 @@ mod tests {
         test_causal_mask_proving_helper(2, mask, seq_len)
     }
 
+    #[test]
+    fn test_banded_corner_mask_proving() -> Result<()> {
+        // D1.1 α 角掩码（banded_window）三角语义的 prove→verify 回归：
+        // 矩形网格 [q=8 × w=4]，mask poly = [i + off ≥ bw−1]（attended）。
+        // e2e v20 N11 实锤：zeroifier·local（causal band）语义与 SW 的
+        // 三角掩码错配（causal 在 SW 网格恒成立，band 会错误 mask 右下
+        // 角有效位）。
+        let q_len: usize = 8;
+        let e_dim: usize = 4;
+        let bw: usize = 4;
+        let h_dim: usize = 2;
+
+        let mask = AttentionMask::new(f32::NEG_INFINITY).with_banded_window(bw);
+
+        // rank-3（与 e2e 的 [h, q, w] 一致）：L(h,q,e)@R(e,w)->O(h,q,w)
+        let input_shape_left = Shape::new(vec![h_dim, q_len, e_dim]);
+        let input_shape_right = Shape::new(vec![e_dim, bw]);
+
+        let equation = "L(hqe)@R(ew)->O(hqw)".to_string();
+        let einsum = EinSum::new(equation, vec![None], vec![None])?;
+
+        let mut model = Model::new_from_input_shapes(vec![input_shape_left, input_shape_right]);
+        let id = model
+            .add_consecutive_layer(Layer::EinSum(einsum), None)
+            .unwrap();
+        let _ = model
+            .add_consecutive_layer(Layer::AttentionMask(mask), Some(id))
+            .unwrap();
+
+        model.automatic_output_labelling().unwrap();
+        model.describe();
+        prove_model(model, &mut GenStore::default()).unwrap();
+        Ok(())
+    }
+
     fn test_causal_mask_proving_helper(
         rank: usize,
         mask: AttentionMask<f32>,

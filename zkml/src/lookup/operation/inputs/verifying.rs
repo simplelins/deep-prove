@@ -275,6 +275,17 @@ impl LookupInputConfig {
             chunking_info,
             unpadded_input_shape,
         )?;
+        #[cfg(feature = "alpha-debug-shapes")]
+        eprintln!(
+            "[linking-verify] initial_claim={:?} last_claim_eval={:?} last_point_len={} logup_num={:?} logup_den={:?} output_eq_len={} batch_chals={}",
+            initial_claim.into_bigint(),
+            last_claim.evaluation().into_bigint(),
+            last_claim.point().len(),
+            logup_claim.numerators().iter().map(|v| v.into_bigint().to_string()).collect::<Vec<_>>(),
+            logup_claim.denominators().iter().map(|v| v.into_bigint().to_string()).collect::<Vec<_>>(),
+            output_eq_point.len(),
+            batching_challenges.len(),
+        );
 
         let expression = self.build_full_sumcheck_expression::<F>();
         let degree = expression.degree();

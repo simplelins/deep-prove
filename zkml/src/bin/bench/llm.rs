@@ -1,4 +1,4 @@
-use anyhow::bail;
+use anyhow::{Context, bail};
 use ark_bn254::Bn254;
 use chrono::{DateTime, Local};
 use clap::{ArgGroup, Parser, ValueEnum, builder::ArgPredicate};
@@ -132,6 +132,16 @@ struct LLMArgs {
     /// e.g. "--save_params setup" will save the prover and verifier context to "setup.pk" and "setup.vk" in the current directory.
     #[arg(long)]
     save_params: Option<String>,
+
+    /// Path to save the generated proof (msgpack) so verification can be
+    /// re-run without re-proving (debug iteration: prove 4h → verify minutes).
+    #[arg(long)]
+    save_proof: Option<String>,
+
+    /// Path to load a previously saved proof, skipping proving entirely.
+    /// Requires the same model/params/sequence geometry as when it was saved.
+    #[arg(long)]
+    load_proof: Option<String>,
 
     #[arg(long)]
     memory: bool,
@@ -458,7 +468,16 @@ fn main() -> anyhow::Result<()> {
             utils::track::flame_graph_enable();
         }
         let mut full_sentence_tokens: Option<Vec<Token>> = None;
-        let (proof, io) = if args.distributed {
+        // --load-proof：完全跳过证明，直接反序列化上一轮落盘的 (proof, io)。
+        // 调试加速用：验证阶段的修改不需要重新证明。
+        let (proof, io) = if let Some(ref path) = args.load_proof {
+            let bytes = std::fs::read(path).with_context(|| format!("reading proof from {path}"))?;
+            let (proof, io): (zkml::iop::Proof<F, Pcs>, zkml::iop::verifier::IO<F>) =
+                rmp_serde::from_slice(&bytes)
+                    .with_context(|| format!("deserializing proof from {path}"))?;
+            info!("Loaded proof from {path} ({:.1} MB)", bytes.len() as f64 / 1e6);
+            (proof, io)
+        } else if args.distributed {
             info!("Running distributed proving locally...");
             distributed::run_distributed(trace.unwrap(), &driver, &prover_ctx, chunks.unwrap())?
         } else if args.streaming {
@@ -553,6 +572,15 @@ fn main() -> anyhow::Result<()> {
 
         let proof_size = rmp_serde::to_vec(&proof)?.len();
         measure::set(HEADER_PROOF_SIZE, proof_size);
+
+        // 调试用 proof 复用：证明约 4h、验证约数分钟。把 proof+io 落盘后，
+        // 后续只需 --load-proof 重跑验证，把"改诊断→看结果"的循环从 4h 压到分钟级。
+        if let Some(ref path) = args.save_proof {
+            let bytes = rmp_serde::to_vec(&(&proof, &io))?;
+            std::fs::write(path, &bytes)
+                .with_context(|| format!("writing proof to {path}"))?;
+            info!("Saved proof ({:.1} MB) to {path}", bytes.len() as f64 / 1e6);
+        }
 
         verifier_ctx = verifier_ctx.with_max_context(max_ctx);
         info!("Verifying proof...");

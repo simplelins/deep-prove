@@ -47,8 +47,11 @@ impl AttentionMask<Element> {
         // band 多项式的求值用闭式核对（evaluations[0]），不再依赖子 GKR。
         let row_vars = num_vars - ceil_log2(cols_pad);
         let rows_pad = 1usize << row_vars;
-        let additional_mask_poly = match &self.span {
-            AttentionSpan::Local(n) => *n < rows_pad,
+        // decomposed 判据与 prover 的 make_mask_polys 一致：banded_window
+        // （三角 mask，单一多项式）或 Full 或 Local(n ≥ rows_pad) → 单 poly
+        let additional_mask_poly = match (&self.span, self.banded_window) {
+            (_, Some(_)) => false,
+            (AttentionSpan::Local(n), None) => *n < rows_pad,
             _ => false,
         };
         let max_degree = if additional_mask_poly {
@@ -80,7 +83,30 @@ impl AttentionMask<Element> {
 
         let (column_point, row_point) = sumcheck_point.split_at(dim_vars);
 
-        let mut mask_eval = crate::eval_row_ge_col_mle(row_point, column_point);
+        let mut mask_eval = match self.banded_window {
+            Some(bw) => {
+                // 三角 attended [row + col ≥ bw − 1]：闭式 = 后缀和
+                // Σ_{i+j ≥ bw−1} eq_row(i)·eq_col(j)
+                let row_eqs = dp_crypto::poly::eq::evals(row_point);
+                let col_eqs = dp_crypto::poly::eq::evals(column_point);
+                // 后缀和 suffix[t] = Σ_{i ≥ t} row_eqs[i]
+                let mut suffix = vec![F::ZERO; row_eqs.len() + 1];
+                for (i, v) in row_eqs.iter().enumerate().rev() {
+                    suffix[i] = suffix[i + 1] + *v;
+                }
+                let threshold = bw.saturating_sub(1);
+                let mut tri = F::ZERO;
+                for (j, &c) in col_eqs.iter().enumerate() {
+                    // attended 的 i：i ≥ bw−1−j
+                    let t = threshold.saturating_sub(j);
+                    if t < row_eqs.len() {
+                        tri += c * suffix[t];
+                    }
+                }
+                tri
+            }
+            None => crate::eval_row_ge_col_mle(row_point, column_point),
+        };
         if additional_mask_poly {
             // band 多项式 [row < col + n] 的求值用闭式核对（矩形网格下
             // U·S+P 分解不再适用）：prover 上报的 evaluations[0] 必须等于
