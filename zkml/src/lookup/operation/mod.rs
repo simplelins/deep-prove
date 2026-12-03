@@ -146,9 +146,13 @@ pub trait LookupOp {
                     ))
                     .collect::<Vec<Element>>();
 
+                // `decompose_input` now hard-fails if any value's high bits would be
+                // silently discarded (the P1 root cause, §20-§22). The former
+                // p1-debug-only `[p1-drop]` counter is subsumed by that assertion,
+                // which is active in all builds.
                 chunking_info.decompose_input(chunk_data)
             })
-            .collect::<Vec<ChunkedInput>>();
+            .collect::<anyhow::Result<Vec<ChunkedInput>>>()?;
 
         // Now we take the decomposed input chunks and perform lookups on each chunk to get the output chunks
         let chunked_outputs = chunked_inputs

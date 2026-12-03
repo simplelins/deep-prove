@@ -80,7 +80,12 @@ impl LookupOp for LayerNormLookupVerifier {
     }
 
     fn chunking_info(&self, table: &Table) -> Result<ChunkingInfo> {
-        let max_bit_size = self.intermediate_bit_size + FIXED_POINT_SCALE;
+        // P1 修复（§21）：与 RMSNorm 完全同构的缺陷——LayerNorm 的
+        // `apply()` 同样是 `(input * std_dev - mean + rounding) >> right_shift`
+        // 之后查 requant 表（gemm-3 未使用 LayerNorm，故未暴露）。
+        // 详见 rmsnorm/verify.rs 中同名函数的注释。
+        let min_for_zeroing_chunk = self.right_shift() + table.table_bit_size() + 1;
+        let max_bit_size = min_for_zeroing_chunk.max(self.intermediate_bit_size + FIXED_POINT_SCALE);
         ChunkingInfo::new(self.right_shift(), table, max_bit_size, 1)
     }
 

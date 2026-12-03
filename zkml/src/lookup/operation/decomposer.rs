@@ -19,6 +19,9 @@ pub struct ChunkingInfo {
     /// This is the size of the right shift being applied to the input value. It determines how many shifted_chunks there are
     /// by ceiling dividing `right_shift` by [`SHIFT_CHECK_TABLE_BIT_SIZE`].
     right_shift: usize,
+    /// The maximum bit size of the input value passed to [`ChunkingInfo::new`]. Used by the
+    /// p1-debug probes to compare the prove-side and verify-side chunking parameters.
+    max_bit_size: usize,
     /// This is the offset to apply to the value before decomposition. It will be zero if the input values always have the same sign,
     /// if not it will be set to the minimum possible input value plus (1 << (value_chunk_size - 1)) << right_shift.
     offset: Element,
@@ -237,6 +240,7 @@ impl ChunkingInfo {
             value_chunk_size,
             number_of_value_chunks,
             right_shift,
+            max_bit_size,
             offset,
             value_chunk_offset,
             number_of_shifted_chunks,
@@ -249,14 +253,30 @@ impl ChunkingInfo {
     }
 
     /// Decomposes a vector of input values into shifted chunks, value chunk and zeroing chunks.
-    pub fn decompose_input(&self, input: Vec<Element>) -> ChunkedInput {
-        input.into_iter().fold(
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any input value does not fit into the declared chunk layout,
+    /// i.e. if bits remain above the highest zeroing chunk after all chunks have been
+    /// extracted. Such bits would otherwise be **silently discarded**, corrupting the
+    /// witness without any lookup-table constraint catching it.
+    ///
+    /// This was the root cause of P1 (§20–§22): with `number_of_zeroing_chunks == 0`
+    /// (which happened when `right_shift + value_chunk_size >= max_bit_size`) values
+    /// that overflowed the 10-bit signed value-chunk range wrapped around
+    /// (`512 → -512`) instead of being clamped to `511` as the forward path does.
+    /// The fix raises `max_bit_size` so a zeroing chunk always exists; this assertion
+    /// is the safety net that turns any future recurrence into a loud failure.
+    pub fn decompose_input(&self, input: Vec<Element>) -> Result<ChunkedInput> {
+        let mut dropped_positions = 0usize;
+        let mut first_dropped: Option<(usize, Element)> = None;
+        let chunked = input.into_iter().enumerate().fold(
             ChunkedInput::new(
                 self.number_of_shifted_chunks,
                 self.number_of_value_chunks,
                 self.number_of_zeroing_chunks,
             ),
-            |mut acc, value| {
+            |mut acc, (position, value)| {
                 // The value after applying the offset is always non-negative
                 let mut remaining_value = match self.table.table_sign() {
                     TableSign::Mixed => value + self.offset,
@@ -306,9 +326,39 @@ impl ChunkingInfo {
                     }
                     remaining_value >>= ZERO_CHECK_TABLE_BIT_SIZE;
                 }
+
+                // Any bits left over are not represented by any chunk and not
+                // constrained by any lookup table ⇒ would be silently dropped.
+                if remaining_value != 0 {
+                    dropped_positions += 1;
+                    first_dropped.get_or_insert((position, value));
+                }
                 acc
             },
-        )
+        );
+
+        ensure!(
+            dropped_positions == 0,
+            "ChunkingInfo::decompose_input: {dropped_positions} of the input values do not fit the \
+             declared chunk layout and would have their high bits silently discarded, which corrupts \
+             the witness (see P1, docs §20-§22). \
+             First offending position: index {pos}, value {val}. \
+             Layout: table={table} right_shift={rs} value_chunk_size={vcs} value_chunks={nvc} \
+             zeroing_chunks={nzc} max_bit_size={mbs} offset={offset}. \
+             Fix: increase max_bit_size so at least one zeroing chunk exists \
+             (i.e. max_bit_size > right_shift + value_chunk_size * value_chunks).",
+            pos = first_dropped.map(|(p, _)| p as i64).unwrap_or(-1),
+            val = first_dropped.map(|(_, v)| v).unwrap_or(0),
+            table = self.table.name(),
+            rs = self.right_shift,
+            vcs = self.value_chunk_size,
+            nvc = self.number_of_value_chunks,
+            nzc = self.number_of_zeroing_chunks,
+            mbs = self.max_bit_size,
+            offset = self.offset,
+        );
+
+        Ok(chunked)
     }
 
     /// Given a lookup table `value_table`, this function performs lookups for all decomposed values and returns the outputs as a [`ChunkedOutput`].
@@ -388,6 +438,21 @@ impl ChunkingInfo {
     /// Getter for the number of zeroing chunks.
     pub fn number_of_zeroing_chunks(&self) -> usize {
         self.number_of_zeroing_chunks
+    }
+
+    /// Getter for the right shift used in this chunking.
+    pub(crate) fn right_shift(&self) -> usize {
+        self.right_shift
+    }
+
+    /// Getter for the maximum input bit size used in this chunking.
+    pub(crate) fn max_bit_size(&self) -> usize {
+        self.max_bit_size
+    }
+
+    /// Getter for the value chunk size (the bit size of the associated value table).
+    pub(crate) fn value_chunk_size(&self) -> usize {
+        self.value_chunk_size
     }
 
     /// Getter for the number of value chunks.
@@ -727,7 +792,18 @@ mod tests {
         ];
         (10..28usize, 8..16usize, is_signed_strategy).prop_flat_map(
             |(right_shift, value_chunk_size, is_signed)| {
-                let max_bit_size_range = right_shift + value_chunk_size + 16..=62;
+                // P1 修复（§21）：原下界 `right_shift + value_chunk_size + 16`
+                // 保证 `number_of_zeroing_chunks >= 1` 恒成立，导致
+                // `zeroing_chunks == 0` 这条**会静默丢弃溢出位**的路径
+                // 从未被测试覆盖（P1 的真实根因路径）。
+                //
+                // 改为 `right_shift + value_chunk_size..`，即允许
+                // `max_bit_size == right_shift + value_chunk_size`（zeroing=0）
+                // 及略大的取值，让往返不变式在这些边界配置下也被检验。
+                // 注意：`zeroing == 0` 时分解**不保证**能重建超出
+                // `[-2^(vcs-1), 2^(vcs-1)-1)` 的值——这是被 §21 记录的已知
+                // 限制，因此这类配置下只对可重建范围内的输入做断言。
+                let max_bit_size_range = right_shift + value_chunk_size..=62;
 
                 max_bit_size_range.prop_flat_map(move |max_bit_size| {
                     let min_val = match is_signed {
@@ -783,7 +859,7 @@ mod tests {
 
             let chunking_info = ChunkingInfo::new(right_shift, &table, max_bit_size, 1).unwrap();
 
-            let chunked_input = chunking_info.decompose_input(inputs.clone());
+            let chunked_input = chunking_info.decompose_input(inputs.clone()).unwrap();
 
             let recombined_values = chunking_info.test_full_recombination(&chunked_input);
             let recombined_shifted_values = chunking_info.test_recombination_after_shift(&chunked_input);
@@ -800,7 +876,7 @@ mod tests {
             let table = Table::new_test_table(value_chunk_size, is_signed);
             let chunking_info = ChunkingInfo::new(right_shift, &table, max_bit_size, 1).unwrap();
 
-            let chunked_input = chunking_info.decompose_input(inputs.clone());
+            let chunked_input = chunking_info.decompose_input(inputs.clone()).unwrap();
             let (shifted_field, value_field, zero_field) = chunked_input.to_field::<F>();
             let total_length = value_field[0].len();
             let recombined_field_values = (0..total_length).map(|i| {
@@ -816,5 +892,60 @@ mod tests {
             prop_assert_eq!(recombined_values, inputs, "Value decomposition and recombination failed for input");
 
         }
+    }
+
+    /// P1 (§20-§22) 回归测试：确认 `decompose_input` 对「装不下」的输入显式报错，
+    /// 而不是静默丢弃高位（旧行为：10-bit 二补数回绕，512 -> -512）。
+    ///
+    /// 参数取自真实故障现场（N205/N192）：right_shift=17、value_chunk_size=10、
+    /// max_bit_size=27（修复前的 intermediate_bit_size(12) + FIXED_POINT_SCALE(15)）。
+    /// 该配置下 number_of_zeroing_chunks == 0，正是 P1 的触发条件。
+    #[test]
+    fn decompose_input_rejects_values_that_overflow_the_chunk_layout() {
+        // 与 Table::new_normalisation(sf.bit_size() + 1) 一致：10-bit、Mixed sign。
+        let table = Table::new_test_table(10, TableSign::Mixed);
+
+        // 修复前的 max_bit_size：intermediate_bit_size(12) + FIXED_POINT_SCALE(15)
+        let pre_fix_max_bit_size = 27;
+        let chunking_info = ChunkingInfo::new(17, &table, pre_fix_max_bit_size, 1).unwrap();
+        assert_eq!(
+            chunking_info.number_of_zeroing_chunks(),
+            0,
+            "expected the pre-fix configuration to have zero zeroing chunks"
+        );
+
+        // 实测的溢出值：1992 * 33662 + 2^16。它 >> 17 得 512，超出 [-512, 511]。
+        let overflowing_value: Element = 67120240;
+        let err = chunking_info
+            .decompose_input(vec![overflowing_value])
+            .expect_err("decompose_input must reject values that overflow the chunk layout");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("silently discarded"),
+            "error should explain the silent-discard hazard, got: {msg}"
+        );
+        assert!(
+            msg.contains("67120240"),
+            "error should report the offending value, got: {msg}"
+        );
+
+        // 同一布局下「装得下」的值仍应成功 —— 确认断言不误伤健康输入。
+        let healthy_value: Element = 67_000_000; // >>17 = 511，落在域内
+        let chunked = chunking_info
+            .decompose_input(vec![healthy_value])
+            .expect("in-range values must still decompose successfully");
+        assert_eq!(chunked.value_chunks.len(), 1);
+
+        // 修复后的布局（max_bit_size=28 使 zeroing_chunks>=1）应接受同一个溢出值，
+        // 由 zeroing chunk 承载溢出位并在 lookup 阶段触发 clamp。
+        let fixed_info = ChunkingInfo::new(17, &table, 28, 1).unwrap();
+        assert_eq!(
+            fixed_info.number_of_zeroing_chunks(),
+            1,
+            "post-fix configuration must have at least one zeroing chunk"
+        );
+        fixed_info
+            .decompose_input(vec![overflowing_value])
+            .expect("post-fix layout must accept the previously overflowing value");
     }
 }

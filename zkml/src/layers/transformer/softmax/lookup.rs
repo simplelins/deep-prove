@@ -82,7 +82,7 @@ impl LookupOp for QuantisedSoftmaxData {
 
                 chunking_info.decompose_input(chunk_data)
             })
-            .collect::<Vec<ChunkedInput>>();
+            .collect::<Result<Vec<ChunkedInput>>>()?;
 
         // Now we take the decomposed input chunks and perform lookups on each chunk to get the output chunks
         let chunked_outputs = chunked_inputs

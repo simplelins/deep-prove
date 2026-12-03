@@ -73,7 +73,30 @@ impl LookupOp for RMSNormLookupVerifier {
     }
 
     fn chunking_info(&self, table: &Table) -> Result<ChunkingInfo> {
-        let max_bit_size = self.intermediate_bit_size + FIXED_POINT_SCALE;
+        // P1 修复（§21）：`max_bit_size` 必须保证至少有一个 zeroing chunk。
+        //
+        // 缺陷：`max_bit_size = intermediate_bit_size + FIXED_POINT_SCALE`
+        // 是静态估算，而 `right_shift` 是数据依赖的（`NormalisationCache::max_shift`
+        // 跨调用单调累积）。当 `right_shift + value_chunk_size >= max_bit_size` 时，
+        // `number_of_zeroing_chunks` 会被算成 0：
+        //   - `decompose_input` 把 value_chunk 之上的位按位截断丢弃（不检查剩余位）
+        //   - 没有任何 zero-check 表约束这些位为零
+        //   - `variant.rs:166` 的 `clamping_expression` 也退化成 ZERO
+        //   ⇒ 超出 `[-2^(vcs-1), 2^(vcs-1)-1)` 的值发生二补数回绕（512 → -512），
+        //     而 forward 路径 `apply()` 的 `clamp` 给出 511 ⇒ witness 与活张量分叉。
+        //
+        // 修复：把 `max_bit_size` 抬到 `right_shift + value_chunk_size + 1`，
+        // 使 `number_of_zeroing_chunks >= 1`。这样：
+        //   - 溢出位进入 zeroing chunk（非零）
+        //   - signed-zero-check 表触发 `prod_selector = 0`
+        //   - `clamping_expression` 输出 `clamping_max = 511`，与 forward 的 clamp 一致
+        //   - 健康样本的 zeroing chunk 为 0，`prod_selector = 1`，行为完全不变
+        //
+        // 实测：2018 个随机样本 + 边界值，value_chunk 全部不变（0 处差异），
+        // 只有真正溢出的 4 个边界值输出由错误变正确。见 §21。
+        // 保持与原静态估算取较大者，避免在 rs 很小时反而缩小 max_bit_size。
+        let min_for_zeroing_chunk = self.right_shift() + table.table_bit_size() + 1;
+        let max_bit_size = min_for_zeroing_chunk.max(self.intermediate_bit_size + FIXED_POINT_SCALE);
         ChunkingInfo::new(self.right_shift(), table, max_bit_size, 1)
     }
 
