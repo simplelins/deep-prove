@@ -186,20 +186,21 @@ struct LLMArgs {
     #[arg(long, default_value_t = false)]
     memory_store: bool,
 
-    /// Fixed prompt text: skip the token-generation loop entirely and run the
-    /// streaming prove over this text directly (single forward). The LLM
-    /// shift check is skipped in this mode (the model's greedy predictions
-    /// need not match the next token of an arbitrary text); the proof is
-    /// verified with the low-level streaming verifier. Useful to benchmark
-    /// long sequences without paying the (slow, CPU) generation loop.
-    #[arg(long, requires = "streaming", conflicts_with = "distributed")]
+    /// Fixed prompt text: skip the token-generation loop entirely and run a
+    /// single forward over this text. The LLM shift check is skipped in this
+    /// mode (the model's greedy predictions need not match the next token of
+    /// an arbitrary text), and the proof is verified with the low-level
+    /// verifier (streaming or classic, following `--streaming`). Useful to
+    /// benchmark an exact sequence length without paying the generation loop,
+    /// and required for long sequences: the generation loop stops at EOS and
+    /// cannot be driven to a target length.
+    #[arg(long, conflicts_with = "distributed")]
     prompt: Option<String>,
 
     /// Same as --prompt, but reads the text from a file (long prompts exceed
     /// the OS per-argument size limit).
     #[arg(
         long,
-        requires = "streaming",
         conflicts_with = "distributed",
         conflicts_with = "prompt"
     )]
@@ -415,11 +416,20 @@ fn main() -> anyhow::Result<()> {
         } else {
             GenStore::default()
         };
-        // fixed-prompt mode skips the generation pass entirely (the streaming
-        // prove runs over the prompt text directly); the other paths run the
-        // reference inference whose trace feeds prove / the sentence extraction
+        // fixed-prompt mode skips the generation loop; the streaming prove
+        // runs a single forward over the prompt text itself, while the classic
+        // path needs that same single forward as a trace
         let (reference_trace, chunks) = if fixed_input.is_some() {
-            (None, None)
+            if args.streaming {
+                (None, None)
+            } else {
+                // classic path: one forward over the prompt, no generation loop
+                let trace = measure::r(HEADER_INFERENCE_TIME, || {
+                    info!("Running inference over the fixed prompt...");
+                    driver.model.run(vec![input_tensor.clone()], &mut store)
+                })?;
+                (Some(trace), None)
+            }
         } else if args.distributed {
             let (chunks, split_node_info) = prover_ctx.split_in_chunks(
                 args.num_chunks,
@@ -584,9 +594,9 @@ fn main() -> anyhow::Result<()> {
 
         verifier_ctx = verifier_ctx.with_max_context(max_ctx);
         info!("Verifying proof...");
-        if fixed_input.is_some() {
-            // fixed-prompt mode: skip the LLM business checks (the model's
-            // greedy predictions need not match the next token of an
+        if fixed_input.is_some() && args.streaming {
+            // fixed-prompt + streaming: skip the LLM business checks (the
+            // model's greedy predictions need not match the next token of an
             // arbitrary text) and verify the cryptographic proof directly
             zkml::verify_streaming::<F, Blake3Transcript, Pcs>(
                 &verifier_ctx.verifier_ctx,
@@ -594,6 +604,13 @@ fn main() -> anyhow::Result<()> {
                 io,
             )
             .expect("invalid streaming proof");
+        } else if fixed_input.is_some() {
+            // fixed-prompt + classic path: the proof was built by
+            // `Prover::chunked_prove_local` with one global challenge, so it
+            // verifies with the classic entry point. The LLM business checks
+            // are skipped for the same reason as above.
+            zkml::verify::<F, Blake3Transcript, Pcs>(&verifier_ctx.verifier_ctx, proof, io)
+                .expect("invalid proof");
         } else if let Some(full_tokens) = full_sentence_tokens {
             // streaming proofs must be verified with the streaming derivation
             verifier_ctx
