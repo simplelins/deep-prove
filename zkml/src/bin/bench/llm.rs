@@ -180,6 +180,24 @@ struct LLMArgs {
     #[arg(long, default_value_t = 48, requires = "streaming")]
     stream_max_segments: usize,
 
+    /// Derive the segment count from a memory ceiling instead of taking
+    /// `--stream-max-segments` verbatim: pick the **largest** per-segment
+    /// volume whose projected peak stays under
+    /// `--stream-peak-budget-gb` (default: 85% of total RAM).
+    ///
+    /// Measurements show the peak during proving grows with the per-segment
+    /// volume, while larger segments only save time with diminishing returns
+    /// (GPT-2 s=512: 6→4 segments = −3.4% time for +23% memory). So the
+    /// optimum is "the largest segment that still fits", which is what this
+    /// computes. Overrides `--stream-max-segments`.
+    #[arg(long, default_value_t = false, requires = "streaming")]
+    stream_auto_segments: bool,
+
+    /// Peak RSS ceiling for `--stream-auto-segments`, in GB.
+    /// Defaults to 85% of the machine's total RAM.
+    #[arg(long, requires = "stream_auto_segments")]
+    stream_peak_budget_gb: Option<f64>,
+
     /// Use the purely in-memory store (no disk backing at all): skips the
     /// write-behind disk round-trip of the safety-net store. Pages cannot be
     /// recovered once every in-memory copy is dropped.
@@ -523,12 +541,93 @@ fn main() -> anyhow::Result<()> {
             let mode = StreamingMode::Pipeline {
                 window: args.stream_window,
             };
+            // --stream-auto-segments: derive the segment count from a memory
+            // ceiling. The peak during proving grows with the per-segment
+            // volume (report §6.5.3), and larger segments only buy time with
+            // diminishing returns, so we take the largest segment that fits.
+            let max_segments = if args.stream_auto_segments {
+                let ram = total_ram_bytes();
+                let ceiling_bytes = match args.stream_peak_budget_gb {
+                    Some(gb) => (gb * 1024.0 * 1024.0 * 1024.0) as u64,
+                    None if ram > 0 => ram / 100 * 85,
+                    None => bail!(
+                        "--stream-auto-segments needs --stream-peak-budget-gb \
+                         (cannot read total RAM from /proc/meminfo)"
+                    ),
+                };
+                let resident = current_rss_bytes();
+                let strategy =
+                    zkml::iop::chunking::LLMChunkingStrategy::new_vertical_only(
+                        full_sentence_tensor.data().len(),
+                        &prover_ctx.model_ctx,
+                    );
+                // 1) memory ceiling: segment volume must not exceed what the
+                //    projected peak allows (k = 8, conservative across models)
+                let mem_cap = strategy.segment_cap_for_peak(
+                    ceiling_bytes as usize,
+                    resident as usize,
+                    8,
+                    1,
+                );
+                // 2) speed ceiling: the measured optimum differs by model
+                //    size (report §6.6.1). Resident RSS after context
+                //    generation identifies the class reliably: GPT-2 ~7 GB,
+                //    Gemma-270M ~16 GB, Gemma-1B ~39 GB, LLaMA-2-7B ~129 GB.
+                //      small (<=64 GB): best at 1.7-4.25 GB, but gains only
+                //        3-9% and 3.85 GB already regressed for Gemma-1B,
+                //        so cap at 2 GB (covers every small-model optimum
+                //        except Gemma-270M's marginal 3.6-4.25 GB).
+                //      large (>64 GB): 7B prefers <=0.96 GB — 1.60 GB was
+                //        4.7% slower and +30% memory — so cap at 1 GB.
+                const SPEED_CAP_SMALL: usize = 2 * 1024 * 1024 * 1024;
+                const SPEED_CAP_LARGE: usize = 1 * 1024 * 1024 * 1024;
+                let speed_cap = if resident > 64 * 1024 * 1024 * 1024 {
+                    SPEED_CAP_LARGE
+                } else {
+                    SPEED_CAP_SMALL
+                };
+                let cap = mem_cap.min(speed_cap);
+                let (mut n, mut seg_bytes) = strategy
+                    .num_segments_for_segment_cap(&prover_ctx.model_ctx, cap.max(1));
+                // 3) hard segment-count ceiling. Large traces with a small
+                //    speed cap can otherwise explode into 60-100 segments
+                //    (LLaMA-2-7B s=1024 with a 1 GB cap -> 69 segments), and
+                //    every segment re-pays the fixed cost (table proofs,
+                //    boundary commitments, opening, transcript). 48 is the
+                //    value all measured 7B runs used, including s=2048
+                //    (48 segments / 6.74 h), so it is the largest count with
+                //    direct evidence behind it. Exceeding it trades a small
+                //    memory win for an unmeasured time regression.
+                const MAX_SEGMENTS_CEILING: usize = 48;
+                if n > MAX_SEGMENTS_CEILING {
+                    n = MAX_SEGMENTS_CEILING;
+                    let stream_bytes = strategy
+                        .stream_volume_elements(&prover_ctx.model_ctx)
+                        .saturating_mul(std::mem::size_of::<zkml::Element>());
+                    seg_bytes = stream_bytes / (n - 2).max(1);
+                }
+                info!(
+                    "Auto segments: resident {:.1} GB, ceiling {:.1} GB -> \
+                     mem cap {:.2} GB, speed cap {:.2} GB, using cap {:.2} GB \
+                     => {n} segments (ceiling {MAX_SEGMENTS_CEILING}), \
+                     {:.2} GB/segment",
+                    resident as f64 / 1024.0 / 1024.0 / 1024.0,
+                    ceiling_bytes as f64 / 1024.0 / 1024.0 / 1024.0,
+                    mem_cap as f64 / 1024.0 / 1024.0 / 1024.0,
+                    speed_cap as f64 / 1024.0 / 1024.0 / 1024.0,
+                    cap as f64 / 1024.0 / 1024.0 / 1024.0,
+                    seg_bytes as f64 / 1024.0 / 1024.0 / 1024.0,
+                );
+                n
+            } else {
+                args.stream_max_segments
+            };
             let (stream_trace, proof, io) = measure::r("streaming_prove_full", || {
                 driver.prove_streaming_with_max_segments(
                     &prover_ctx,
                     full_sentence_tensor,
                     args.stream_budget_mb * 1024 * 1024,
-                    args.stream_max_segments,
+                    max_segments,
                     mode,
                     &mut store,
                 )
@@ -674,6 +773,21 @@ fn current_rss_bytes() -> u64 {
         })
         .unwrap_or(0);
     pages * 4096
+}
+
+/// Total usable RAM in bytes (`MemTotal` in /proc/meminfo).
+/// Returns 0 if it cannot be read (caller must then require an explicit
+/// `--stream-peak-budget-gb`).
+fn total_ram_bytes() -> u64 {
+    static MEMINFO: &str = "/proc/meminfo";
+    let kb = std::fs::read_to_string(MEMINFO)
+        .ok()
+        .and_then(|s| {
+            s.lines().find(|l| l.starts_with("MemTotal:"))?.split_whitespace().nth(1)
+                .and_then(|v| v.parse::<u64>().ok())
+        })
+        .unwrap_or(0);
+    kb * 1024
 }
 
 impl MemProbe {

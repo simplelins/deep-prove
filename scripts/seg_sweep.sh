@@ -101,14 +101,21 @@ segs=f(r'splitting the model in (\d+) chunks')
 peak=f(r'进程累计峰值: \S+ \(([\d.]+)')
 # 计时从 bench CSV 取（日志里只有 span 名）
 prove=''
+files=[]
 base=os.path.basename(log)[:-4]            # 去掉 .log
 m=re.match(r'^(.*)_(\d{8}_\d{6})$',base)
 if m:
     ts=m.group(2)
     d=os.path.join(os.path.dirname(log),'runlog')
-    # CSV 名形如 sweep.<tag>.s<seq>.seg<G>.<bench-model>_s<seq>.<ts>.csv
-    # 用时间戳锚定，避免 stem 拼接不一致
-    files=sorted(glob.glob(os.path.join(d,f'sweep.*.{ts}.csv')))
+    # CSV 名形如 sweep.<tag>.s<seq>.seg<G>.<bench-model>_s<seq>.<bench_ts>.csv
+    # bench 自己会再取一次时间戳（可能比外层晚 1-2 秒），所以按
+    # 「tag + seq + seg 前缀」匹配后取最新写入的一个。
+    parts = base.split('_')                # [tag, s<seq>, seg<G>, <ts>]
+    if len(parts) >= 3:
+        pre = f'sweep.{parts[0]}.{parts[1]}.{parts[2]}.'
+        cands = sorted(glob.glob(os.path.join(d, pre + '*.csv')),
+                       key=os.path.getmtime)
+        files = cands[-1:]
     if files:
         rows=list(csv.DictReader(open(files[-1],errors='ignore')))
         if rows:

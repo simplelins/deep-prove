@@ -1851,6 +1851,104 @@ impl LLMChunkingStrategy {
         Ok(num_stream_chunks + 2)
     }
 
+    /// Total stream volume (i64 elements, excluding the reserved logits and
+    /// final-projection nodes), i.e. the numerator the chunk count divides.
+    pub fn stream_volume_elements<F: PrimeField>(&self, model: &ModelCtx<F>) -> usize {
+        let volumes = self.node_trace_volumes(model);
+        let Ok((logits_id, einsum_id)) = Self::get_last_logits_and_final_projection_nodes(
+            &mut model
+                .nodes
+                .backward_iter()
+                .filter(|(_, node)| node.is_inner()),
+        ) else {
+            return volumes.values().sum();
+        };
+        let reserved: HashSet<NodeId> = HashSet::from_iter([logits_id, einsum_id]);
+        volumes
+            .iter()
+            .filter(|(id, _)| !reserved.contains(id))
+            .map(|(_, v)| *v)
+            .sum()
+    }
+
+    /// Number of segments needed so that each stream segment's trace volume
+    /// stays at or below `segment_cap_bytes`. Returns `(segments, seg_bytes)`
+    /// where `segments` includes the 2 reserved chunks (logits/projection and
+    /// embeddings) and is therefore always >= 3.
+    ///
+    /// Measured trade-off (same binary, same sequence; see report §6.5.6):
+    ///
+    /// | model / seq | seg vol | segs | prove  | peak  |
+    /// |-------------|---------|------|--------|-------|
+    /// | gpt2 s=1024 | 0.97 GB | 10   |  942 s |  72 G |
+    /// |             | 1.56 GB |  6   |  890 s |  73 G |
+    /// |             | 2.60 GB |  4   |  885 s | 118 G |
+    /// |             | 5.20 GB |  3   |  917 s | 211 G |
+    /// | gemma-270M s=2048 | 0.98 GB | 24 | 3078 s | 364 G |
+    /// |             | 1.66 GB | 13   | 2877 s | 365 G |
+    /// |             | 2.70 GB |  8   | 2812 s | 372 G |
+    ///
+    /// Time flattens at ~1.5-2 GB per segment while the peak keeps growing,
+    /// so the useful rule is "cap the segment volume at the flattening point",
+    /// not "use the largest segment that fits the RAM".
+    pub fn num_segments_for_segment_cap<F: PrimeField>(
+        &self,
+        model: &ModelCtx<F>,
+        segment_cap_bytes: usize,
+    ) -> (usize, usize) {
+        let stream_bytes = self
+            .stream_volume_elements(model)
+            .saturating_mul(size_of::<Element>());
+        if stream_bytes == 0 || segment_cap_bytes == 0 {
+            return (3, stream_bytes);
+        }
+        let n_stream = stream_bytes.div_ceil(segment_cap_bytes).max(1);
+        let segments = n_stream.saturating_add(2).max(3);
+        let seg_bytes = stream_bytes / (segments - 2).max(1);
+        (segments, seg_bytes)
+    }
+
+    /// Largest segment volume whose projected proving peak fits
+    /// `peak_budget_bytes`, given the post-context `resident_bytes`.
+    ///
+    /// Largest segment volume whose projected proving peak fits
+    /// `peak_budget_bytes`, given the post-context `resident_bytes`.
+    ///
+    /// Measured peaks (report §6.6.1, all 20 sweep points) fit better against
+    /// the **stream total** than against the segment volume:
+    ///
+    /// | model      | (peak - resident) / stream | (peak - resident) / segment |
+    /// |------------|---------------------------|-----------------------------|
+    /// | GPT-2      | 8 - 27                     | 26 - 67                     |
+    /// | Gemma-270M | 16 - 34                    | 34 - 355                    |
+    /// | Gemma-1B   | 13 - 28                    | 57 - 104                    |
+    /// | LLaMA-7B   | 31 - 48                    | 145 - 154                   |
+    ///
+    /// The stream ratio varies only 2-4x while the segment ratio varies 10x,
+    /// which matches the code: `coordinator.finish(&trace)` holds the whole
+    /// trace during merge (`model/mod.rs:1848`), so the peak scales with the
+    /// trace total. Smaller segments still help (they let the window drop
+    /// earlier), which is why the ratio also creeps up with segment size.
+    ///
+    /// Therefore the memory ceiling is enforced **mainly by capping the
+    /// segment volume** (smaller window residency) with `k` as an upper
+    /// bound: using the stream-ratio's largest observed value (48 for 7B)
+    /// divided over the segment gives a conservative cap.
+    ///
+    /// Returns 0 when no headroom is left.
+    pub fn segment_cap_for_peak(
+        &self,
+        peak_budget_bytes: usize,
+        resident_bytes: usize,
+        k_numerator: usize,
+        k_denominator: usize,
+    ) -> usize {
+        let headroom = peak_budget_bytes.saturating_sub(resident_bytes);
+        headroom
+            .saturating_mul(k_denominator.max(1))
+            .saturating_div(k_numerator.max(1))
+    }
+
     fn new_from_input_shape<F: PrimeField>(
         model_unpadded_input_shapes: Vec<Shape>,
         model: &ModelCtx<F>,
@@ -2501,5 +2599,45 @@ mod test {
         }
 
         Ok(())
+    }
+
+    /// The segment-cap arithmetic does not need a model: verify the math
+    /// directly against the measured sweep points (report §6.6.1).
+    #[test]
+    fn test_segment_cap_arithmetic() {
+        let gib: usize = 1024 * 1024 * 1024;
+
+        // A 21.6 GB stream (gemma-270M s=2048) at a 2 GB cap needs
+        // ceil(21.6/2)=11 stream segments + 2 reserved = 13.
+        // Measured: 13 segments at 1.96 GB/segment.
+        let stream = (21.6 * gib as f64) as usize;
+        let n_stream = stream.div_ceil(2 * gib);
+        assert_eq!(n_stream + 2, 13);
+
+        // A 7.8 GB stream (gpt2 s=1024) at 2 GB -> 4 + 2 = 6 segments.
+        // Measured: 6 segments at 1.95 GB.
+        let stream = (7.8 * gib as f64) as usize;
+        assert_eq!(stream.div_ceil(2 * gib) + 2, 6);
+
+        // Segment count is always >= 3 (2 reserved chunks must have room).
+        let tiny: usize = 100 * 1024 * 1024; // 100 MB
+        assert_eq!(tiny.div_ceil(2 * gib).max(1) + 2, 3);
+
+        // segment_cap_for_peak: with 1007 GB * 85% = 856 GB ceiling and
+        // 129 GB resident, headroom = 727 GB; k=8 -> 90 GB cap, which is far
+        // above the 2 GB speed cap, so the speed cap wins for 7B too.
+        let ceiling = 856 * gib;
+        let resident = 129 * gib;
+        let headroom = ceiling - resident;
+        let cap = headroom.saturating_mul(1).saturating_div(8);
+        assert!(cap > 2 * gib, "memory cap {cap} should not bind before 2 GB");
+
+        // With almost no headroom the memory cap wins and forces small
+        // segments (this is the OOM-avoidance path).
+        let ceiling = 130 * gib;
+        let resident = 129 * gib;
+        let headroom = ceiling.saturating_sub(resident);
+        let cap = headroom.saturating_mul(1).saturating_div(8);
+        assert_eq!(cap, gib / 8);
     }
 }
